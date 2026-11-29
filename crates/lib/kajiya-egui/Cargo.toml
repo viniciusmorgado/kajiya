@@ -1,0 +1,20 @@
+[package]
+name = "kajiya-egui"
+description = "egui rendering on the kajiya render graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+kajiya-backend = { path = "../kajiya-backend" }
+kajiya-rg = { path = "../kajiya-rg" }
+kajiya-shared = { path = "../kajiya-shared" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+egui = { version = "0.37.0", default-features = false, features = ["bytemuck"] }
+
+[dev-dependencies]
+kajiya = { path = "../kajiya" }
+egui = { version = "0.37.0", features = ["bytemuck", "default_fonts"] }
+log = "0.4.29"
