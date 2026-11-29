@@ -43,8 +43,38 @@ as Markdown and JSON:
   of frames);
 * min / mean / median / p95 / p99 / max of the CPU frame time and of the GPU
   time;
+* stutter: how many frames take over 25, 33.3 and 50 ms, for the CPU frame
+  time and for the GPU time. A count of slow frames varies less between runs
+  than a single worst frame;
+* the 20 worst CPU frames: frame, position along the flight, frame time, GPU
+  time of the same frame, the CPU time of each phase of the frame, and the
+  stalling events of the frame;
+* the 20 worst GPU frames, each with the three passes that took the most time
+  over their own average;
+* mean, p99 and max of each CPU phase;
+* the stalling events over the run, and how many frames had each;
 * commands per frame;
 * the average GPU time of every pass, slowest first.
+
+The CPU phases of a frame are:
+
+| Phase | |
+|---|---|
+| app | the frame callback (moving the camera and the lights) |
+| egui | finishing the overlay: layout, font texture uploads, tessellation |
+| prepare | building and compiling the render graph; pipelines are created here the first time a pass uses them |
+| GPU wait | waiting for the GPU to finish the frame from two frames ago: high when GPU-bound |
+| record | writing the frame constants, creating transient resources, recording the passes |
+| submit | submitting the passes |
+| acquire | acquiring the swapchain image: high when presentation is the bottleneck |
+| present | recording, submitting and presenting the final image |
+| retire | releasing the frame's resources |
+| other | the rest of the frame time: the window event loop and the start of the next frame |
+
+The stalling events are blocking uploads (the CPU waits for the GPU to run
+them), waits for an idle GPU, and creation of images, buffers and pipelines.
+
+The JSON also lists every measured frame with its times, phases and events.
 
 Closing the window before the end writes no report.
 
