@@ -1,0 +1,19 @@
+[package]
+name = "kajiya-shader-builder"
+description = "Compiles the kajiya Rust-GPU shaders to SPIR-V and reflects them"
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Pinned to the nightly Rust-GPU needs (rust-toolchain.toml), so it is a
+# workspace of its own, outside the main workspace. `kajiya`'s build script
+# runs it.
+[workspace]
+
+[dependencies]
+spirv-builder = "0.11.0"
+rspirv = "0.13.0"
+
+[profile.release]
+debug = false

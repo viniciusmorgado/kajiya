@@ -1,0 +1,24 @@
+[package]
+name = "kajiya-shaders"
+description = "Rust-GPU shaders of the kajiya renderer"
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Compiled to SPIR-V by `kajiya-shader-builder` with the nightly toolchain
+# Rust-GPU needs, so it is a workspace of its own and not part of the main
+# workspace (which builds on stable).
+[workspace]
+
+[lib]
+crate-type = ["dylib", "lib"]
+test = false
+doctest = false
+
+[dependencies]
+spirv-std = "0.11.0"
+kajiya-shared = { path = "../kajiya-shared" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }
