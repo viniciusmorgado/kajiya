@@ -39,6 +39,7 @@ use kajiya_backend::{
     dynamic_constants::MAX_DYNAMIC_CONSTANTS_STORAGE_BUFFER_BYTES,
 };
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Descriptor set index of the frame constants.
 pub const FRAME_CONSTANTS_SET: u32 = 2;
@@ -85,6 +86,18 @@ pub struct FrameOutput {
     pub exports: ExportedResources,
     /// Commands recorded for the frame.
     pub stats: CommandStats,
+    pub cpu: DrawFrameTimes,
+    pub gpu_frame: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrawFrameTimes {
+    pub gpu_wait_ms: f64,
+    pub record_ms: f64,
+    pub submit_ms: f64,
+    pub acquire_ms: f64,
+    pub present_ms: f64,
+    pub retire_ms: f64,
 }
 
 enum TemporalRg {
@@ -277,9 +290,17 @@ impl Renderer {
         // The dynamic constants region of this frame was last used two
         // frames ago.
         let region = self.frame_index % DYNAMIC_CONSTANTS_BUFFER_COUNT;
+        let mut cpu = DrawFrameTimes::default();
+        let mut step = Instant::now();
+        let mut lap = |slot: &mut f64| {
+            let now = Instant::now();
+            *slot = (now - step).as_secs_f64() * 1000.0;
+            step = now;
+        };
         self.device
             .wait_for_submission(self.region_submissions[region])?;
-        self.device.begin_profiler_frame(region);
+        lap(&mut cpu.gpu_wait_ms);
+        let gpu_frame = self.device.begin_profiler_frame(region);
 
         let frame_constants_layout = prepare_frame_constants(&mut self.dynamic_constants);
 
@@ -304,11 +325,15 @@ impl Renderer {
         let mut present_error = None;
         let (mut retired_rg, submission) = if targets.is_empty() {
             let retired_rg = executing_rg.record_presentation_cb(&mut main_cb, &[]);
+            lap(&mut cpu.record_ms);
             let submission = device.submit(main_cb, &[], &[])?;
+            lap(&mut cpu.submit_ms);
             (retired_rg, submission)
         } else {
+            lap(&mut cpu.record_ms);
             // Get the GPU busy before acquiring, which may block.
             device.submit(main_cb, &[], &[])?;
+            lap(&mut cpu.submit_ms);
 
             let mut acquired: Vec<(usize, SwapchainImage)> = Vec::with_capacity(targets.len());
             for &index in &targets {
@@ -320,6 +345,7 @@ impl Renderer {
                     }
                 }
             }
+            lap(&mut cpu.acquire_ms);
 
             let mut presentation_cb = device.begin_command_buffer()?;
             let retired_rg = if present_error.is_none() {
@@ -344,6 +370,7 @@ impl Renderer {
                     present_error.get_or_insert(err);
                 }
             }
+            lap(&mut cpu.present_ms);
             (retired_rg, submission)
         };
 
@@ -363,6 +390,7 @@ impl Renderer {
         self.region_submissions[region] = submission;
         self.frame_index += 1;
         self.device.retire()?;
+        lap(&mut cpu.retire_ms);
 
         if let Some(err) = present_error {
             return Err(err.into());
@@ -374,6 +402,8 @@ impl Renderer {
             submission,
             exports,
             stats,
+            cpu,
+            gpu_frame,
         })
     }
 }

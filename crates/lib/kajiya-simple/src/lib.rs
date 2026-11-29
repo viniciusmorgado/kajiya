@@ -31,7 +31,8 @@ mod main_loop;
 
 pub use glam::*;
 pub use input::*;
-pub use kajiya::backend::{CommandStats, GpuFrameProfile, GpuScopeTime};
+pub use kajiya::backend::{CommandStats, FrameEvents, GpuFrameProfile, GpuScopeTime};
+pub use kajiya::rg::DrawFrameTimes;
 pub use kajiya::{
     self, CameraBodyMatrices, CameraLens, LookThroughCamera, RenderMode, RendererSettings,
     ShadingMode, WorldFrameDesc, WorldRenderer, camera::IntoCameraBodyMatrices,
