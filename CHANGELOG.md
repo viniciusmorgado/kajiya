@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Triangle lights at secondary hits (diffuse GI, reflections, irradiance
+  cache, world radiance cache) are picked by resampled importance sampling
+  and traced with one shadow ray per hit; the diffuse GI and reflection
+  tracers used to trace one shadow ray per light, so their cost no longer
+  grows with the number of lights. The reference path tracer keeps its
+  uniform light sampling.
 - New maintainer: the project is maintained independently of Embark Studios.
 - Every shader is written in Rust (`kajiya-shaders`) and compiled with
   Rust-GPU by the build script of `kajiya`; HLSL, GLSL and committed SPIR-V

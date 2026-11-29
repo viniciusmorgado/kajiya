@@ -11,8 +11,8 @@
 use super::lookup::WrcFarFieldQuery;
 use crate::ircache::{IrcacheBuffers, IrcacheLookupParams};
 use crate::shared::frame_constants::FrameConstants;
-use crate::shared::hash::{hash_combine2, hash1, hash1_mut, uint_to_u01_float};
-use crate::shared::lights::{TriangleLight, sample_triangle_light};
+use crate::shared::hash::{hash_combine2, hash1};
+use crate::shared::lights::TriangleLight;
 use crate::shared::math::build_orthonormal_basis;
 use crate::shared::math::consts::{FLT_MAX, M_PI};
 use crate::shared::prelude::*;
@@ -24,6 +24,7 @@ use crate::sky::TexCube;
 use crate::util::bindless::{BindlessTextures, layered_brdf_from_gbuffer_ndotv};
 use crate::util::blue_noise::blue_noise_for_pixel;
 use crate::util::image::Tex2d;
+use crate::util::lights::sample_triangle_lights;
 use crate::util::rt::{rt_is_shadowed, trace_gbuffer};
 use spirv_std::ray_tracing::AccelerationStructure;
 use spirv_std::{Image, Sampler, spirv};
@@ -141,46 +142,19 @@ pub fn wrc_see_through_rgen(
         }
 
         if USE_LIGHTS {
-            let urand = Vec2::new(
-                uint_to_u01_float(hash1_mut(&mut rng)),
-                uint_to_u01_float(hash1_mut(&mut rng)),
+            let light = sample_triangle_lights(
+                acceleration_structure,
+                shadow_payload,
+                frame_constants,
+                triangle_lights_dyn,
+                primary_hit.position,
+                gbuffer.normal,
+                1e-3,
+                2e-3,
+                &mut rng,
             );
-
-            let mut light_idx = 0;
-            while light_idx < frame_constants.triangle_light_count {
-                let triangle_light = triangle_lights_dyn[light_idx as usize];
-                let light_sample = sample_triangle_light(triangle_light.as_triangle(), urand);
-                let shadow_ray_origin = primary_hit.position;
-                let to_light_ws = light_sample.pos - shadow_ray_origin;
-                let dist_to_light2 = to_light_ws.dot(to_light_ws);
-                let to_light_norm_ws = to_light_ws / dist_to_light2.sqrt();
-
-                let to_psa_metric = to_light_norm_ws.dot(gbuffer.normal).max(0.0)
-                    * to_light_norm_ws.dot(-light_sample.normal).max(0.0)
-                    / dist_to_light2;
-
-                if to_psa_metric > 0.0 {
-                    let is_shadowed = rt_is_shadowed(
-                        acceleration_structure,
-                        RayDesc::new(
-                            shadow_ray_origin,
-                            to_light_norm_ws,
-                            1e-3,
-                            dist_to_light2.sqrt() - 2e-3,
-                        ),
-                        shadow_payload,
-                    );
-
-                    let bounce_albedo = gbuffer.albedo.lerp(Vec3::ONE, 0.04);
-                    let brdf_value = bounce_albedo * to_psa_metric / M_PI;
-
-                    if !is_shadowed {
-                        total_radiance +=
-                            triangle_light.radiance() * brdf_value / light_sample.pdf.value;
-                    }
-                }
-                light_idx += 1;
-            }
+            let bounce_albedo = gbuffer.albedo.lerp(Vec3::ONE, 0.04);
+            total_radiance += light.radiance * bounce_albedo / M_PI;
 
             if USE_IRCACHE {
                 let mut bufs = IrcacheBuffers {
