@@ -66,23 +66,38 @@ impl Bounds {
     }
 }
 
-/// `(u, height, w)` of the eye and of the point it looks at.
+/// `(u, height, w)` of the eye and of the point it looks at. Heights are in
+/// meters above the lowest point of the model; Sponza's atrium floor is 1 m
+/// above it, and the floor of the upper galleries 4.3 m.
 type Shot = ([f32; 3], [f32; 3]);
 
-/// The flight: down the atrium at eye level, across both arcades, up to the
-/// end wall, back over the atrium, a look down from above, along the upper
-/// gallery, and back to the start.
+/// The flight, kept inside Sponza's atrium: its end walls are at `u` 0.125
+/// and 0.875, its side walls at `w` 0.25 and 0.75, and the arcade columns at
+/// `w` 0.4 and 0.6 (measured by casting rays against the model). Down the
+/// atrium at eye level, into both arcades, towards the far end wall, up over
+/// the atrium, a look down from above, along the upper gallery, and back to
+/// the start.
+///
+/// The camera enters and leaves the gallery through the middle of an arch
+/// of the upper arcade (`u` 0.477 and 0.621), above its balustrade; three
+/// keys share the `u` of each crossing so the spline goes straight through.
 const FLIGHT: &[Shot] = &[
-    ([0.06, 1.7, 0.50], [0.50, 2.5, 0.50]),
-    ([0.25, 1.7, 0.46], [0.38, 2.2, 0.12]),
-    ([0.45, 1.7, 0.54], [0.58, 2.2, 0.88]),
-    ([0.70, 1.9, 0.50], [0.95, 3.5, 0.50]),
-    ([0.88, 3.0, 0.50], [0.97, 5.0, 0.30]),
-    ([0.80, 6.0, 0.55], [0.20, 3.0, 0.50]),
-    ([0.55, 9.0, 0.50], [0.50, 0.0, 0.35]),
-    ([0.30, 6.5, 0.30], [0.70, 6.0, 0.12]),
-    ([0.12, 4.0, 0.60], [0.50, 1.5, 0.50]),
-    ([0.06, 1.7, 0.50], [0.50, 2.5, 0.50]),
+    ([0.17, 2.6, 0.50], [0.60, 3.2, 0.50]),
+    ([0.32, 2.6, 0.47], [0.40, 2.6, 0.27]),
+    ([0.50, 2.6, 0.53], [0.60, 2.6, 0.73]),
+    ([0.68, 2.6, 0.50], [0.86, 3.5, 0.50]),
+    ([0.68, 5.5, 0.50], [0.30, 4.0, 0.50]),
+    ([0.55, 9.5, 0.50], [0.50, 1.0, 0.42]),
+    // Into the gallery.
+    ([0.477, 6.2, 0.55], [0.477, 6.0, 0.25]),
+    ([0.477, 6.2, 0.45], [0.477, 6.0, 0.25]),
+    ([0.477, 6.1, 0.34], [0.70, 5.9, 0.34]),
+    // Along it, then out.
+    ([0.621, 6.1, 0.34], [0.621, 6.0, 0.60]),
+    ([0.621, 6.2, 0.45], [0.621, 6.0, 0.70]),
+    ([0.621, 6.2, 0.55], [0.30, 3.5, 0.50]),
+    ([0.40, 4.6, 0.50], [0.20, 2.8, 0.50]),
+    ([0.17, 2.6, 0.50], [0.60, 3.2, 0.50]),
 ];
 
 pub struct CameraPose {
@@ -232,7 +247,8 @@ mod tests {
             max: Vec3::new(10.0, 10.0, 5.0),
         };
         let start = camera_at(&bounds, 0.0).position;
-        assert!(start.abs_diff_eq(bounds.point(0.06, 1.7, 0.5), 1e-4));
+        let [u, h, w] = FLIGHT[0].0;
+        assert!(start.abs_diff_eq(bounds.point(u, h, w), 1e-4));
         let end = camera_at(&bounds, 1.0).position;
         assert!(end.abs_diff_eq(start, 1e-4));
     }
