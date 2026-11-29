@@ -21,10 +21,16 @@ use crate::shared::working_color_space::{
     crunched_luma_chroma_to_linear_rgb, linear_rgb_to_crunched_luma_chroma,
 };
 use crate::util::image::Tex2d;
+use crate::util::sync::group_memory_barrier_with_group_sync;
 use spirv_std::{Sampler, spirv};
 
 const USE_BBOX_CLAMP: bool = true;
 const USE_TEMPORAL_FILTER: bool = true;
+
+const GROUP_SIZE: i32 = 8;
+const KERNEL_RADIUS: i32 = 2;
+const TILE_WIDTH: u32 = (GROUP_SIZE + 2 * KERNEL_RADIUS) as u32;
+const TILE_TEXELS: usize = (TILE_WIDTH * TILE_WIDTH) as usize;
 
 fn linear_to_working(v: Vec4) -> Vec4 {
     linear_rgb_to_crunched_luma_chroma(v)
@@ -52,11 +58,32 @@ pub fn temporal_filter_cs(
     #[spirv(descriptor_set = 0, binding = 32)] sampler_lnc: &Sampler,
     #[spirv(uniform, descriptor_set = 2, binding = 0)] frame_constants: &FrameConstants,
     #[spirv(global_invocation_id)] px: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] gid: UVec3,
+    #[spirv(local_invocation_index)] lindex: u32,
+    #[spirv(workgroup)] input_tile: &mut [Vec4; TILE_TEXELS],
+    #[spirv(workgroup)] history_luma_tile: &mut [f32; TILE_TEXELS],
 ) {
     let px = px.truncate();
     let output_tex_size = constants.output_tex_size;
     let size = isize_of(output_tex_size);
     let ipx = px.as_ivec2();
+    let history_mult = Vec3::splat(frame_constants.pre_exposure_delta).extend(1.0);
+
+    // The 5x5 neighborhoods of the group's pixels, loaded once into
+    // workgroup memory in the working space (every pixel of the group takes
+    // part, including those outside of the image).
+    let tile_origin = gid.truncate().as_ivec2() * GROUP_SIZE - IVec2::splat(KERNEL_RADIUS);
+    let mut i = lindex;
+    while i < TILE_TEXELS as u32 {
+        let p = tile_origin + IVec2::new((i % TILE_WIDTH) as i32, (i / TILE_WIDTH) as i32);
+        input_tile[i as usize] = linear_to_working(load(input_tex, p, size));
+        history_luma_tile[i as usize] =
+            working_luma(linear_to_working(load(history_tex, p, size) * history_mult).xyz());
+        i += (GROUP_SIZE * GROUP_SIZE) as u32;
+    }
+    group_memory_barrier_with_group_sync();
+
     if ipx.x >= size.x || ipx.y >= size.y {
         return;
     }
@@ -75,7 +102,6 @@ pub fn temporal_filter_cs(
     let center = linear_to_working(input_tex.fetch(px));
     let reproj: Vec4 = reprojection_tex.fetch(px);
 
-    let history_mult = Vec3::splat(frame_constants.pre_exposure_delta).extend(1.0);
     let history = {
         let v: Vec4 = history_tex.fetch(px);
         linear_to_working(v * history_mult)
@@ -86,18 +112,16 @@ pub fn temporal_filter_cs(
     let mut wsum = 0.0;
     let mut hist_vsum = 0.0;
 
-    let k = 2;
+    let k = KERNEL_RADIUS;
     {
         let mut y = -k;
         while y <= k {
             let mut x = -k;
             while x <= k {
-                let offset = IVec2::new(x, y);
-                let neigh = linear_to_working(load(input_tex, ipx + offset, size));
-                let hist_neigh =
-                    linear_to_working(load(history_tex, ipx + offset, size) * history_mult);
-
-                let hist_luma = working_luma(hist_neigh.xyz());
+                let tile_idx =
+                    ((lid.y as i32 + k + y) * TILE_WIDTH as i32 + lid.x as i32 + k + x) as usize;
+                let neigh = input_tile[tile_idx];
+                let hist_luma = history_luma_tile[tile_idx];
 
                 let w =
                     (-3.0 * (x * x + y * y) as f32 / ((k as f32 + 1.0) * (k as f32 + 1.0))).exp();
