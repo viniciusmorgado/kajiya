@@ -376,7 +376,10 @@ fn build_mips(extent: [u32; 2], mip0: Vec<u8>, srgb: bool) -> Vec<Vec<u8>> {
     let mut mips = Vec::with_capacity(levels as usize);
     mips.push(mip0);
 
-    let to_linear = |v: u8| -> f32 {
+    // Lookup tables: decoding is exact per byte; encoding quantizes the
+    // linear value to 12 bits, finer than the 8-bit output needs.
+    const ENCODE_STEPS: usize = 4096;
+    let decode: [f32; 256] = std::array::from_fn(|v| {
         let c = v as f32 / 255.0;
         if !srgb {
             c
@@ -385,18 +388,22 @@ fn build_mips(extent: [u32; 2], mip0: Vec<u8>, srgb: bool) -> Vec<Vec<u8>> {
         } else {
             ((c + 0.055) / 1.055).powf(2.4)
         }
-    };
-    let from_linear = |c: f32| -> u8 {
-        let c = c.clamp(0.0, 1.0);
-        let v = if !srgb {
-            c
-        } else if c <= 0.003_130_8 {
-            c * 12.92
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        };
-        (v * 255.0 + 0.5) as u8
-    };
+    });
+    let encode: Vec<u8> = (0..=ENCODE_STEPS)
+        .map(|i| {
+            let c = i as f32 / ENCODE_STEPS as f32;
+            let v = if !srgb {
+                c
+            } else if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (v * 255.0 + 0.5) as u8
+        })
+        .collect();
+    let to_linear = |v: u8| decode[v as usize];
+    let from_linear = |c: f32| encode[(c.clamp(0.0, 1.0) * ENCODE_STEPS as f32 + 0.5) as usize];
 
     for level in 1..levels {
         let src = mips.last().unwrap();

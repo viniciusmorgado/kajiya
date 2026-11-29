@@ -7,3 +7,7 @@ target/
 view_state*.ron
 # Shaders are compiled by the build; SPIR-V is never committed.
 *.spv
+
+# Downloaded by the benchmark (`cargo run --bin bench`), and its reports.
+/assets/meshes/sponza/
+/bench-results/

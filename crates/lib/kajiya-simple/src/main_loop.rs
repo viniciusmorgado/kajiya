@@ -181,10 +181,7 @@ impl SimpleMainLoop {
         builder: SimpleMainLoopBuilder,
         window_attributes: WindowAttributes,
     ) -> anyhow::Result<Self> {
-        let _ = env_logger::Builder::new()
-            .filter_level(builder.default_log_level)
-            .parse_default_env()
-            .try_init();
+        init_logging(builder.default_log_level);
 
         let event_loop = EventLoop::new().context("creating the event loop")?;
         let display = event_loop
@@ -277,6 +274,15 @@ impl SimpleMainLoop {
             None => Ok(()),
         }
     }
+}
+
+/// Logs to stderr at `default_level`, unless `RUST_LOG` says otherwise. Does
+/// nothing when a logger is already installed.
+pub fn init_logging(default_level: log::LevelFilter) {
+    let _ = env_logger::Builder::new()
+        .filter_level(default_level)
+        .parse_default_env()
+        .try_init();
 }
 
 /// The render and temporal upscale extents for a logical output size.

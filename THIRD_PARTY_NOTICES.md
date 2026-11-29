@@ -48,3 +48,10 @@ below, under their own licenses. The full texts are in [`LICENSES/`](LICENSES/).
 
 The meshes in `assets/meshes/` keep the license files that came with them in
 their own directories.
+
+## Sponza (benchmark scene)
+
+- Crytek Sponza (Frank Meinl, Crytek; original by Marko Dabrovic), as
+  packaged in the [Khronos glTF sample assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Sponza).
+- Not part of this repository: `bench` downloads it on the first run into
+  `assets/meshes/sponza/`, under the terms stated in that sample's README.

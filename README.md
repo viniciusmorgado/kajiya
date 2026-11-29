@@ -172,10 +172,19 @@ For the `view` app, DPI scaling in the operating system affects the physical num
 
 For example, `--width 1920 --height 1080 --temporal-upsampling 1.5` will produce a `1920x1080` image by upsampling by a factor of `1.5` from `1280x720`. Most of the rendering will then happen with `1.5 * 1.5 = 2.25` times fewer pixels, resulting in an _almost_ 2x speedup.
 
+## Benchmark
+
+```
+cargo run --bin bench --release
+```
+
+Flies through Sponza (downloaded on the first run) with moving lights, shows FPS, GPU pass times and draw calls on screen, and writes a report to `bench-results/`. See [the benchmark guide](docs/benchmark.md).
+
 ## Technical guides
 
 * [Working on Rust shaders](docs/rust-shaders.md)
 * [Using `kajiya` as a crate](docs/using-kajiya.md)
+* [Benchmark](docs/benchmark.md)
 
 ## Known issues
 
