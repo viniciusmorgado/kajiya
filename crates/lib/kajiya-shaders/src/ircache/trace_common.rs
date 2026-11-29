@@ -10,8 +10,7 @@
 use crate::ircache::{IrcacheBuffers, IrcacheLookupParams};
 use crate::shared::frame_constants::FrameConstants;
 use crate::shared::hash::{hash1_mut, uint_to_u01_float};
-use crate::shared::layered_brdf::LayeredBrdf;
-use crate::shared::lights::{TriangleLight, sample_triangle_light};
+use crate::shared::lights::TriangleLight;
 use crate::shared::math::build_orthonormal_basis;
 use crate::shared::math::consts::FLT_MAX;
 use crate::shared::mesh::Vertex;
@@ -22,6 +21,7 @@ use crate::shared::rt::{GbufferRayPayload, GbufferRaytrace, RayDesc, ShadowRayPa
 use crate::shared::sun::{sun_color, sun_direction};
 use crate::sky::TexCube;
 use crate::util::bindless::{BindlessTextures, layered_brdf_from_gbuffer_ndotv};
+use crate::util::lights::sample_one_triangle_light;
 use crate::util::rt::{rt_is_shadowed, trace_gbuffer};
 use spirv_std::Sampler;
 use spirv_std::ray_tracing::AccelerationStructure;
@@ -40,70 +40,6 @@ const MAX_PATH_LENGTH: u32 = 1;
 
 fn pack_dist(x: f32) -> f32 {
     x.min(1.0)
-}
-
-/// The light arriving at `position` (with shading `normal`) from one
-/// randomly selected emissive triangle, through `brdf`, divided by the
-/// selection and area pdfs; zero without triangle lights or when shadowed.
-/// `world_to_tangent` and `wo` are in the shading frame of `normal`.
-#[allow(clippy::too_many_arguments)]
-pub fn sample_one_triangle_light(
-    acceleration_structure: &AccelerationStructure,
-    shadow_payload: &mut ShadowRayPayload,
-    frame_constants: &FrameConstants,
-    triangle_lights: &[TriangleLight],
-    position: Vec3,
-    normal: Vec3,
-    world_to_tangent: Mat3,
-    wo: Vec3,
-    brdf: &LayeredBrdf,
-    rng: &mut u32,
-) -> Vec3 {
-    let light_count = frame_constants.triangle_light_count;
-    if light_count == 0 {
-        return Vec3::ZERO;
-    }
-
-    let light_selection_pmf = 1.0 / light_count as f32;
-    let light_idx = hash1_mut(rng) % light_count;
-    let urand = Vec2::new(
-        uint_to_u01_float(hash1_mut(rng)),
-        uint_to_u01_float(hash1_mut(rng)),
-    );
-
-    let triangle_light = triangle_lights[light_idx as usize];
-    let light_sample = sample_triangle_light(triangle_light.as_triangle(), urand);
-    let shadow_ray_origin = position;
-    let to_light_ws = light_sample.pos - position;
-    let dist_to_light2 = to_light_ws.dot(to_light_ws);
-    let to_light_norm_ws = to_light_ws / dist_to_light2.sqrt();
-
-    let to_psa_metric = to_light_norm_ws.dot(normal).max(0.0)
-        * to_light_norm_ws.dot(-light_sample.normal).max(0.0)
-        / dist_to_light2;
-
-    if to_psa_metric > 0.0 {
-        let wi = world_to_tangent * to_light_norm_ws;
-
-        let is_shadowed = rt_is_shadowed(
-            acceleration_structure,
-            RayDesc::new(
-                shadow_ray_origin,
-                to_light_norm_ws,
-                1e-3,
-                dist_to_light2.sqrt() - 2e-3,
-            ),
-            shadow_payload,
-        );
-
-        if !is_shadowed {
-            return triangle_light.radiance() * brdf.evaluate(wo, wi) / light_sample.pdf.value
-                * to_psa_metric
-                / light_selection_pmf;
-        }
-    }
-
-    Vec3::ZERO
 }
 
 /// The resources [`ircache_trace`] reads. (Plain parameters: a struct

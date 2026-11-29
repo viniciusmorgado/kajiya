@@ -45,13 +45,35 @@ jobs:
         working-directory: crates/lib/kajiya-shader-builder
         run: rustup toolchain install
 
-      # A CPU Vulkan driver, so the GPU tests run instead of being skipped.
+      # A CPU Vulkan driver, so the GPU tests run instead of being skipped;
+      # vulkan-tools and gdb are for the diagnostics below.
       - name: install lavapipe
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers vulkan-tools gdb
+
+      - name: show the Vulkan driver
+        if: runner.os == 'Linux'
+        run: vulkaninfo --summary || true
 
       - run: cargo fetch
       - name: cargo test build
         run: cargo build --workspace --tests
       - name: cargo test
+        env:
+          RUST_BACKTRACE: 1
         run: cargo test --workspace
+
+      # A crash inside the Vulkan driver (the GPU tests run lavapipe on the
+      # CPU) kills the test process without a Rust backtrace. Run the GPU
+      # test binaries again, one test at a time, under gdb to get the native
+      # one and the name of the test.
+      - name: backtrace of crashed GPU tests
+        if: failure() && runner.os == 'Linux'
+        run: |
+          for spec in "kajiya device" "kajiya render_graph" "kajiya renderer" "kajiya-egui ui"; do
+            set -- $spec
+            bin=$(cargo test -p "$1" --test "$2" --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\))/\1/p')
+            echo "::group::$1 --test $2 ($bin)"
+            gdb -batch -ex run -ex bt --args "$bin" --test-threads=1 || true
+            echo "::endgroup::"
+          done

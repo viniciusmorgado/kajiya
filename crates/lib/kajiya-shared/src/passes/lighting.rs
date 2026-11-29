@@ -30,3 +30,9 @@ pub struct LightGbufferConstants {
     pub use_sky_ambient_fallback: u32,
     pub pad: u32,
 }
+
+/// Candidates drawn per shading point when secondary hits pick one
+/// triangle light by resampled importance sampling
+/// ([`crate::lights::select_triangle_light`]). Scenes with at most this
+/// many triangle lights consider every light instead.
+pub const TRIANGLE_LIGHT_RIS_CANDIDATES: u32 = 4;

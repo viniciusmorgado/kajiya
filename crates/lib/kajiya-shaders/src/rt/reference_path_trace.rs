@@ -9,7 +9,6 @@
 //!
 //! Bindings: 0 the accumulation image (read and written).
 
-use crate::ircache::trace_common::sample_one_triangle_light;
 use crate::shared::atmosphere::atmosphere_default;
 use crate::shared::frame_constants::FrameConstants;
 use crate::shared::hash::{hash_combine2, hash1, hash1_mut, uint_to_u01_float};
@@ -21,6 +20,7 @@ use crate::shared::rt::{GbufferRayPayload, GbufferRaytrace, RayDesc, ShadowRayPa
 use crate::shared::sun::{sample_sun_direction, sun_color, sun_direction};
 use crate::shared::view_ray::ViewRayContext;
 use crate::util::bindless::{BindlessTextures, layered_brdf_from_gbuffer_ndotv};
+use crate::util::lights::sample_one_triangle_light_uniform;
 use crate::util::rt::{rt_is_shadowed, trace_gbuffer};
 use spirv_std::ray_tracing::AccelerationStructure;
 use spirv_std::{Image, Sampler, spirv};
@@ -218,7 +218,7 @@ pub fn reference_path_trace_rgen(
 
                 if USE_LIGHTS {
                     total_radiance += throughput
-                        * sample_one_triangle_light(
+                        * sample_one_triangle_light_uniform(
                             acceleration_structure,
                             shadow_payload,
                             frame_constants,

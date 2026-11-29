@@ -14,7 +14,6 @@
 //! (`ircache::IrcacheBuffers`), 10 the radiance atlas (RGBA32F; rgb
 //! radiance, a hit distance).
 
-use crate::ircache::trace_common::sample_one_triangle_light;
 use crate::ircache::{IrcacheBuffers, IrcacheLookupParams};
 use crate::shared::frame_constants::FrameConstants;
 use crate::shared::hash::{hash_combine2, hash1};
@@ -33,6 +32,7 @@ use crate::shared::sampling::r2_sequence;
 use crate::shared::sun::{sun_color, sun_direction};
 use crate::sky::TexCube;
 use crate::util::bindless::{BindlessTextures, layered_brdf_from_gbuffer_ndotv};
+use crate::util::lights::sample_one_triangle_light;
 use crate::util::rt::{rt_is_shadowed, trace_gbuffer};
 use spirv_std::ray_tracing::AccelerationStructure;
 use spirv_std::{Image, Sampler, spirv};
