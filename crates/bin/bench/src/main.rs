@@ -14,6 +14,7 @@
 
 mod capture;
 mod download;
+mod ghost;
 mod scene;
 mod stats;
 
@@ -102,13 +103,31 @@ struct Opt {
     /// runs can be compared pixel by pixel.
     #[arg(long, value_delimiter = ',')]
     capture: Vec<u32>,
+
+    /// At every `--capture` frame, freeze the scene until the temporal
+    /// passes converge and report how far the moving image was from the
+    /// converged one (ghosting) and the shimmer of the still image (headless
+    /// runs only; the timings of such runs are not meaningful).
+    #[arg(long)]
+    ghost_test: bool,
+
+    /// Turns motion blur off (it hides ghosting in captures).
+    #[arg(long)]
+    no_motion_blur: bool,
 }
 
 /// Simulated time step of the lights, as if the run was at 60 FPS.
 const SIMULATED_DT: f32 = 1.0 / 60.0;
 
+/// Adaptation speed (log2) that keeps the automatic exposure still.
+const EXPOSURE_FROZEN_SPEED_LOG2: f32 = -100.0;
+
 /// The scene and the measurements of a run.
 struct Bench {
+    /// Render the last frame's scene again, without advancing or measuring
+    /// (the ghosting test).
+    frozen: bool,
+    ghost_frames: Vec<ghost::GhostFrame>,
     /// Unix time of the start of the run, in the file names of its outputs.
     stamp: u64,
     /// The next frame time includes a capture's stall; leave it out.
@@ -161,6 +180,7 @@ impl Bench {
         exposure.dynamic_exposure.enabled = true;
         exposure.dynamic_exposure.histogram_clipping.low = 0.1;
         exposure.dynamic_exposure.histogram_clipping.high = 0.1;
+        world.settings_mut().motion_blur = !opt.no_motion_blur;
 
         let ray_tracing = world.ray_traced_passes_active();
         let device = world.device().physical_device();
@@ -201,6 +221,8 @@ impl Bench {
                 .map(|d| d.as_secs())
                 .unwrap_or_default(),
             skip_next_sample: false,
+            frozen: false,
+            ghost_frames: Vec::new(),
             last_frame: Instant::now(),
             fps_smoothed: 0.0,
         })
@@ -229,13 +251,18 @@ impl Bench {
         let frame_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
         self.last_frame = now;
 
+        if self.frozen {
+            // The scene of the last frame again: nothing advances or counts.
+            let k = self
+                .frame_count
+                .saturating_sub(1)
+                .saturating_sub(self.warmup);
+            let desc = self.scene(world, k, true, render_extent);
+            return (desc, false);
+        }
+
         let measuring = self.frame_count >= self.warmup;
         let k = self.frame_count.saturating_sub(self.warmup);
-        let t = if measuring {
-            k as f32 / self.frames.max(1) as f32
-        } else {
-            0.0
-        };
 
         // The first measured frame's time includes the warm-up's last one.
         if measuring && k > 0 && !std::mem::take(&mut self.skip_next_sample) {
@@ -255,6 +282,27 @@ impl Bench {
             };
         }
 
+        let desc = self.scene(world, k, measuring, render_extent);
+        self.frame_count += 1;
+        let done = self.frame_count > self.total_frames();
+        (desc, done)
+    }
+
+    /// Places the lights for measured frame `k` (or the start, during the
+    /// warm-up) and returns the view to render.
+    fn scene(
+        &self,
+        world: &mut WorldRenderer,
+        k: u32,
+        measuring: bool,
+        render_extent: [u32; 2],
+    ) -> WorldFrameDesc {
+        let t = if measuring {
+            k as f32 / self.frames.max(1) as f32
+        } else {
+            0.0
+        };
+
         let light_time = k as f32 * SIMULATED_DT;
         for (i, &light) in self.lights.iter().enumerate() {
             let _ = world.set_instance_transform(
@@ -268,21 +316,17 @@ impl Bench {
             );
         }
 
-        self.frame_count += 1;
-        let done = self.frame_count > self.total_frames();
-
         let pose = scene::camera_at(&self.bounds, t);
         let lens = CameraLens {
             aspect_ratio: render_extent[0] as f32 / render_extent[1].max(1) as f32,
             vertical_fov: 62.0,
             ..Default::default()
         };
-        let desc = WorldFrameDesc {
+        WorldFrameDesc {
             camera_matrices: CameraBodyMatrices::look_at(pose.position, pose.target).through(&lens),
             render_extent,
             sun_direction: scene::sun_direction(t),
-        };
-        (desc, done)
+        }
     }
 
     /// Writes the report; `false` when the run did not finish.
@@ -297,7 +341,8 @@ impl Bench {
             );
             return Ok(());
         }
-        let report = self.collector.finish(self.info);
+        let mut report = self.collector.finish(self.info);
+        report.ghost_test = self.ghost_frames;
         let path = report.write(output, self.stamp)?;
         println!("\n{}", report.to_markdown());
         println!("Report written to {path:?} (and .json)");
@@ -307,6 +352,9 @@ impl Bench {
 
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
+    if opt.ghost_test && (!opt.headless || opt.capture.is_empty()) {
+        anyhow::bail!("--ghost-test needs --headless and --capture");
+    }
     if !opt.capture.is_empty() && !opt.headless {
         anyhow::bail!("--capture needs --headless");
     }
@@ -383,21 +431,26 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
     let mut bench = Bench::new(&mut world, opt, gltf_path)?;
 
     let mut stats = FrameStats::default();
-    let mut last = Instant::now();
     // One frame more than warm-up + measured: the last sample is the time
     // between the last two frames.
     let total = bench.total_frames() + 1;
     let mut next_progress = 0;
+    let mut ghost: Option<GhostState> = None;
     loop {
-        let now = Instant::now();
-        let dt = (now - last).as_secs_f32().clamp(1e-4, 0.25);
-        last = now;
+        // Time-dependent effects (exposure adaptation, motion blur) advance by
+        // a fixed step, so headless runs render the same images every time.
+        let dt = SIMULATED_DT;
 
         let (desc, done) = bench.frame(&mut world, &stats, render_extent, output_extent);
 
-        let capture_frame = bench
-            .last_measured_frame()
-            .filter(|frame| opt.capture.contains(frame));
+        // A capture in motion, or, during a ghosting test, the settled frame
+        // and the one after it.
+        let capture_frame = match &ghost {
+            None => bench
+                .last_measured_frame()
+                .filter(|frame| opt.capture.contains(frame)),
+            Some(g) => (g.frozen_frames + 1 >= ghost::SETTLE_FRAMES).then_some(g.frame),
+        };
 
         let mut recorded: anyhow::Result<()> = Ok(());
         let mut exported = None;
@@ -425,16 +478,85 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
         stats.gpu = device.last_gpu_profile();
         stats.frame_index += 1;
 
-        if let (Some(frame), Some(exported)) = (capture_frame, exported) {
-            device.wait_for_submission(output.submission)?;
-            if let Some((image, _)) = output.exports.image(exported) {
-                let path = opt
-                    .output
-                    .join(format!("kajiya-bench-{}-frame{frame}.png", bench.stamp));
-                capture::write_png(&device, image, &path)?;
-                println!("  captured {path:?}");
+        let captured = match (capture_frame, exported) {
+            (Some(_), Some(exported)) => {
+                device.wait_for_submission(output.submission)?;
+                match output.exports.image(exported) {
+                    Some((image, _)) => Some(capture::read(&device, image)?),
+                    None => None,
+                }
             }
-            bench.skip_next_sample = true;
+            _ => None,
+        };
+        let file = |frame: u32, suffix: &str| {
+            opt.output.join(format!(
+                "kajiya-bench-{}-frame{frame}{suffix}.png",
+                bench.stamp
+            ))
+        };
+
+        match ghost.take() {
+            None => {
+                if let (Some(frame), Some(image)) = (capture_frame, captured) {
+                    let path = file(frame, "");
+                    capture::write_png(&path, image.width, image.height, &image.texels)?;
+                    println!("  captured {path:?}");
+                    if opt.ghost_test {
+                        // Freeze the scene until it settles, with the exposure
+                        // held where it is: the test measures the temporal
+                        // passes, not the exposure adaptation.
+                        bench.frozen = true;
+                        world.settings_mut().exposure.dynamic_exposure.speed_log2 =
+                            EXPOSURE_FROZEN_SPEED_LOG2;
+                        ghost = Some(GhostState {
+                            frame,
+                            moving: image,
+                            settled: None,
+                            frozen_frames: 0,
+                        });
+                    }
+                    bench.skip_next_sample = true;
+                }
+            }
+            Some(mut g) => {
+                g.frozen_frames += 1;
+                match (captured, g.settled.take()) {
+                    // The settled frame.
+                    (Some(image), None) => {
+                        g.settled = Some(image);
+                        ghost = Some(g);
+                    }
+                    // The frame after it: evaluate and resume the flight.
+                    (Some(next), Some(settled)) => {
+                        let result = ghost::evaluate(
+                            g.frame,
+                            &g.moving.texels,
+                            &settled.texels,
+                            &next.texels,
+                        );
+                        let (w, h) = (settled.width, settled.height);
+                        capture::write_png(&file(g.frame, "-settled"), w, h, &settled.texels)?;
+                        capture::write_png(
+                            &file(g.frame, "-ghost"),
+                            w,
+                            h,
+                            &ghost::heat_map(&g.moving.texels, &settled.texels),
+                        )?;
+                        println!(
+                            "  ghosting at frame {}: mean {:.2}, p99 {:.1}, shimmer {:.2} (8-bit levels)",
+                            result.frame, result.ghost_mean, result.ghost_p99, result.shimmer_mean
+                        );
+                        bench.ghost_frames.push(result);
+                        bench.frozen = false;
+                        world.settings_mut().exposure.dynamic_exposure.speed_log2 = 0.0;
+                        bench.skip_next_sample = true;
+                    }
+                    (None, settled) => {
+                        g.settled = settled;
+                        ghost = Some(g);
+                    }
+                }
+            }
         }
 
         let done_frames = stats.frame_index as u32;
@@ -453,6 +575,15 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
     device.wait_idle()?;
     drop(world);
     bench.finish(&opt.output)
+}
+
+/// A capture waiting for the scene to settle (`--ghost-test`).
+struct GhostState {
+    frame: u32,
+    moving: capture::Capture,
+    settled: Option<capture::Capture>,
+    /// Frozen frames rendered so far.
+    frozen_frames: u32,
 }
 
 fn env_logger_init() {

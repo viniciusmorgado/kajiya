@@ -222,6 +222,8 @@ pub struct RendererSettings {
     pub gi: GiSettings,
     pub reflections: ReflectionSettings,
     pub overrides: MaterialOverrides,
+    /// Camera and object motion blur after TAA.
+    pub motion_blur: bool,
     pub debug: DebugSettings,
 }
 
@@ -236,6 +238,7 @@ impl Default for RendererSettings {
             gi: GiSettings::default(),
             reflections: ReflectionSettings::default(),
             overrides: MaterialOverrides::default(),
+            motion_blur: true,
             debug: DebugSettings::default(),
         }
     }
