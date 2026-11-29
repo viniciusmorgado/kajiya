@@ -1,0 +1,17 @@
+[package]
+name = "kajiya-backend"
+description = "Vulkan device layer of the kajiya renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = "0.38.0"
+ash-window = "0.13.0"
+gpu-allocator = { version = "0.28.0", default-features = false, features = ["vulkan", "std"] }
+raw-window-handle = "0.6.2"
+glam = { version = "0.34.3", features = ["bytemuck"] }
+log = "0.4.29"
+thiserror = "2.0.21"
