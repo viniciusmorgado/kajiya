@@ -122,6 +122,7 @@ impl Collector {
                 pipeline_binds: avg_commands(|c| c.pipeline_binds),
             },
             passes,
+            ghost_test: Vec::new(),
         }
     }
 }
@@ -197,6 +198,8 @@ pub struct Report {
     pub per_frame: CommandAverages,
     /// Average GPU time per pass, slowest first.
     pub passes: Vec<PassReport>,
+    /// Results of `--ghost-test`, one per captured frame.
+    pub ghost_test: Vec<crate::ghost::GhostFrame>,
 }
 
 impl Report {
@@ -279,6 +282,34 @@ impl Report {
         let _ = writeln!(s, "| Ray tracing launches | {:.0} |", c.trace_rays);
         let _ = writeln!(s, "| Render graph passes | {:.0} |", c.passes);
         let _ = writeln!(s, "| Pipeline binds | {:.0} |", c.pipeline_binds);
+
+        if !self.ghost_test.is_empty() {
+            let _ = writeln!(s, "\n## Ghosting test\n");
+            let _ = writeln!(
+                s,
+                "Difference between the image in motion and the same view frozen until\nit settles (ghosting), and between two settled frames (shimmer), in\n8-bit levels. Timings of a ghosting test run are not meaningful.\n"
+            );
+            let _ = writeln!(
+                s,
+                "| Frame | Ghosting, mean | Ghosting, p99 | Shimmer, mean |"
+            );
+            let _ = writeln!(s, "|---|---|---|---|");
+            for g in &self.ghost_test {
+                let _ = writeln!(
+                    s,
+                    "| {} | {:.2} | {:.1} | {:.2} |",
+                    g.frame, g.ghost_mean, g.ghost_p99, g.shimmer_mean
+                );
+            }
+            let n = self.ghost_test.len() as f64;
+            let _ = writeln!(
+                s,
+                "| **Average** | **{:.2}** | **{:.1}** | **{:.2}** |",
+                self.ghost_test.iter().map(|g| g.ghost_mean).sum::<f64>() / n,
+                self.ghost_test.iter().map(|g| g.ghost_p99).sum::<f64>() / n,
+                self.ghost_test.iter().map(|g| g.shimmer_mean).sum::<f64>() / n
+            );
+        }
 
         if !self.passes.is_empty() {
             let _ = writeln!(s, "\n## GPU time per pass (average)\n");

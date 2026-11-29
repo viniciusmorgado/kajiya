@@ -576,8 +576,11 @@ impl WorldRenderer {
             )?
             .this_frame_out;
 
-        let mut final_post_input =
-            motion_blur(rg, &anti_aliased, &gbuffer_depth.depth, &reprojection_map);
+        let mut final_post_input = if self.settings.motion_blur {
+            motion_blur(rg, &anti_aliased, &gbuffer_depth.depth, &reprojection_map)
+        } else {
+            anti_aliased
+        };
 
         if let Some(tlas) = tlas.as_ref()
             && self.settings.debug.wrc_see_through
