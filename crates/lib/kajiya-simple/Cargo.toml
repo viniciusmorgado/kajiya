@@ -17,7 +17,7 @@ glam = { version = "0.34.3", features = ["bytemuck"] }
 log = "0.4.29"
 winit = "0.30.13"
 
-egui = { version = "0.37.0", optional = true }
+egui = { version = "0.37.0", features = ["default_fonts"], optional = true }
 egui-winit = { version = "0.37.0", default-features = false, optional = true }
 
 [features]
