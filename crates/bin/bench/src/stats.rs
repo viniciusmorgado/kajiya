@@ -290,14 +290,10 @@ impl Report {
         s
     }
 
-    /// Writes `<dir>/kajiya-bench-<unix time>.{md,json}`; returns the
-    /// Markdown path.
-    pub fn write(&self, dir: &Path) -> anyhow::Result<PathBuf> {
+    /// Writes `<dir>/kajiya-bench-<stamp>.{md,json}` (`stamp`: the Unix time
+    /// the run started); returns the Markdown path.
+    pub fn write(&self, dir: &Path, stamp: u64) -> anyhow::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
         let base = dir.join(format!("kajiya-bench-{stamp}"));
         let md = base.with_extension("md");
         std::fs::write(&md, self.to_markdown())?;

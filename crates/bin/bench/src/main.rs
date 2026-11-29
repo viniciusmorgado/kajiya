@@ -12,13 +12,14 @@
 //! `bench-results/` as Markdown and JSON. `--headless` renders offscreen,
 //! without a window (e.g. on CI machines).
 
+mod capture;
 mod download;
 mod scene;
 mod stats;
 
 use clap::Parser;
 use kajiya::backend::instance::InstanceDesc;
-use kajiya::backend::{Device, DeviceDesc, Format, ImageDesc, Instance};
+use kajiya::backend::{AccessType, Device, DeviceDesc, Format, ImageDesc, Instance};
 use kajiya::passes::output::final_blit;
 use kajiya::rg::Renderer;
 use kajiya::{AddMeshOptions, InstanceId, WorldRendererOptions};
@@ -95,6 +96,12 @@ struct Opt {
     /// Where the report is written.
     #[arg(long, default_value = "bench-results")]
     output: PathBuf,
+
+    /// Measured frames to save as PNG next to the report, e.g. `300,900,1500`
+    /// (headless runs only). Frames are deterministic, so captures of two
+    /// runs can be compared pixel by pixel.
+    #[arg(long, value_delimiter = ',')]
+    capture: Vec<u32>,
 }
 
 /// Simulated time step of the lights, as if the run was at 60 FPS.
@@ -102,6 +109,10 @@ const SIMULATED_DT: f32 = 1.0 / 60.0;
 
 /// The scene and the measurements of a run.
 struct Bench {
+    /// Unix time of the start of the run, in the file names of its outputs.
+    stamp: u64,
+    /// The next frame time includes a capture's stall; leave it out.
+    skip_next_sample: bool,
     bounds: Bounds,
     lights: Vec<InstanceId>,
     warmup: u32,
@@ -185,6 +196,11 @@ impl Bench {
             collector: Collector::default(),
             info,
             frame_count: 0,
+            stamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default(),
+            skip_next_sample: false,
             last_frame: Instant::now(),
             fps_smoothed: 0.0,
         })
@@ -192,6 +208,12 @@ impl Bench {
 
     fn total_frames(&self) -> u32 {
         self.warmup + self.frames
+    }
+
+    /// The measured index of the frame [`Self::frame`] last returned, if it
+    /// is measured.
+    fn last_measured_frame(&self) -> Option<u32> {
+        (self.frame_count > self.warmup).then(|| self.frame_count - 1 - self.warmup)
     }
 
     /// Advances the scene by one frame and records the previous one.
@@ -216,7 +238,7 @@ impl Bench {
         };
 
         // The first measured frame's time includes the warm-up's last one.
-        if measuring && k > 0 {
+        if measuring && k > 0 && !std::mem::take(&mut self.skip_next_sample) {
             self.collector
                 .add(frame_ms, stats.commands, stats.gpu.as_ref());
         }
@@ -265,16 +287,18 @@ impl Bench {
 
     /// Writes the report; `false` when the run did not finish.
     fn finish(self, output: &std::path::Path) -> anyhow::Result<()> {
-        if self.collector.frames() + 1 < self.frames as usize {
+        // Frames are counted, not samples: frames after a capture are left
+        // out of the samples.
+        if self.frame_count <= self.total_frames() {
             println!(
                 "The run was interrupted after {} of {} frames; no report written.",
-                self.collector.frames(),
+                self.frame_count.saturating_sub(self.warmup),
                 self.frames
             );
             return Ok(());
         }
         let report = self.collector.finish(self.info);
-        let path = report.write(output)?;
+        let path = report.write(output, self.stamp)?;
         println!("\n{}", report.to_markdown());
         println!("Report written to {path:?} (and .json)");
         Ok(())
@@ -283,6 +307,9 @@ impl Bench {
 
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
+    if !opt.capture.is_empty() && !opt.headless {
+        anyhow::bail!("--capture needs --headless");
+    }
     let gltf_path = download::ensure_sponza(&opt.scene_dir, !opt.no_download)?;
     if opt.headless {
         run_headless(&opt, &gltf_path)
@@ -357,7 +384,9 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
 
     let mut stats = FrameStats::default();
     let mut last = Instant::now();
-    let total = bench.total_frames();
+    // One frame more than warm-up + measured: the last sample is the time
+    // between the last two frames.
+    let total = bench.total_frames() + 1;
     let mut next_progress = 0;
     loop {
         let now = Instant::now();
@@ -366,12 +395,20 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
 
         let (desc, done) = bench.frame(&mut world, &stats, render_extent, output_extent);
 
+        let capture_frame = bench
+            .last_measured_frame()
+            .filter(|frame| opt.capture.contains(frame));
+
         let mut recorded: anyhow::Result<()> = Ok(());
+        let mut exported = None;
         graph.prepare_frame(|rg| {
             recorded = (|| {
                 let image = world.prepare_render_graph(rg, &desc)?;
                 let mut target = rg.create(ImageDesc::new_2d(Format::R8G8B8A8Unorm, output_extent));
                 final_blit(rg, &image, &mut target);
+                if capture_frame.is_some() {
+                    exported = Some(rg.export(target, AccessType::TransferRead));
+                }
                 Ok(())
             })();
         })?;
@@ -387,6 +424,18 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
         stats.commands = output.stats;
         stats.gpu = device.last_gpu_profile();
         stats.frame_index += 1;
+
+        if let (Some(frame), Some(exported)) = (capture_frame, exported) {
+            device.wait_for_submission(output.submission)?;
+            if let Some((image, _)) = output.exports.image(exported) {
+                let path = opt
+                    .output
+                    .join(format!("kajiya-bench-{}-frame{frame}.png", bench.stamp));
+                capture::write_png(&device, image, &path)?;
+                println!("  captured {path:?}");
+            }
+            bench.skip_next_sample = true;
+        }
 
         let done_frames = stats.frame_index as u32;
         if done_frames * 10 >= next_progress * total {

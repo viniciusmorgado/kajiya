@@ -68,8 +68,9 @@ pub struct RtrRenderer {
     scrambling_tile_buf: Arc<Buffer>,
     sobol_buf: Arc<Buffer>,
 
-    /// Keep the diffuse GI candidates on rough surfaces (roughness > 0.6)
-    /// instead of tracing reflection rays there.
+    /// Keep the diffuse GI candidates on rough surfaces instead of tracing
+    /// reflection rays there: roughness above 0.4 for dielectrics, up to 0.6
+    /// for metals (`kajiya_shared::passes::rtr::rtr_reuses_rtdgi_rays`).
     pub reuse_rtdgi_rays: bool,
 }
 

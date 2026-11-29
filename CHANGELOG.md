@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Rough dielectrics (roughness above 0.4) reuse the diffuse GI rays as
+  their reflection candidates instead of tracing reflection rays; metals
+  keep the former limit of 0.6.
 - Triangle lights at secondary hits (diffuse GI, reflections, irradiance
   cache, world radiance cache) are picked by resampled importance sampling
   and traced with one shadow ray per hit; the diffuse GI and reflection
@@ -40,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bench --capture`: saves chosen measured frames of headless runs as PNG,
+  to compare image quality between builds.
 - `bench`: a deterministic flight through Sponza with moving lights, an
   on-screen overlay and Markdown/JSON reports.
 - Frame statistics: GPU timestamps per render graph pass and counters of

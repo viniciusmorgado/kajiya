@@ -25,6 +25,7 @@ use crate::shared::math::{build_orthonormal_basis, get_uv_i};
 use crate::shared::passes::rtr::{
     RTR_APPROX_MEASURE_CONVERSION, RTR_PDF_STORED_WITH_SURFACE_AREA_METRIC, RTR_ROUGHNESS_CLAMP,
     RTR_USE_TIGHTER_RAY_BIAS, RtrTraceConstants, rtr_encode_cos_theta_for_fp16,
+    rtr_reuses_rtdgi_rays,
 };
 use crate::shared::prelude::*;
 use crate::shared::rt::{GbufferRayPayload, RayDesc, ShadowRayPayload};
@@ -93,9 +94,11 @@ pub fn reflection_rgen(
 
     // Initially, the candidate buffers contain candidates generated via
     // diffuse tracing. For rough surfaces we can skip generating new
-    // candidates just for reflections.
-    // TODO: make this metric depend on spec contrast
-    if constants.reuse_rtdgi_rays != 0 && gbuffer.roughness > 0.6 {
+    // candidates just for reflections; dielectrics, whose specular is dim,
+    // reuse them earlier than metals (`rtr_reuses_rtdgi_rays`).
+    if constants.reuse_rtdgi_rays != 0
+        && rtr_reuses_rtdgi_rays(gbuffer.roughness, gbuffer.metalness)
+    {
         return;
     }
 
