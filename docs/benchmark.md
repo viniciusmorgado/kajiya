@@ -48,6 +48,22 @@ as Markdown and JSON:
 
 Closing the window before the end writes no report.
 
+## Comparing image quality
+
+`--capture` saves measured frames as PNG next to the report
+(`kajiya-bench-<run>-frame<n>.png`). Every run renders the same frames, so
+captures of two builds can be compared pixel by pixel, e.g. before and after a
+change that trades quality for time:
+
+```
+cargo run --bin bench --release -- --headless --capture 300,900,1500
+```
+
+Captures need `--headless`. Each one waits for the GPU, so the frame after it
+is left out of the measurements. Measure times without
+`--graphics-debugging`: with the validation layer, runs with captures are
+much slower.
+
 ## Options
 
 | Option | Default | |
@@ -62,6 +78,7 @@ Closing the window before the end writes no report.
 | `--vsync` | | Wait for v-sync |
 | `--fullscreen` | | Borderless full screen |
 | `--no-overlay` | | Hide the statistics window |
+| `--capture` | | Measured frames to save as PNG, e.g. `300,900,1500` (`--headless` only) |
 | `--graphics-debugging` | | Vulkan validation layer (slow) |
 
 The moving lights are emissive meshes turned into triangle lights. They light

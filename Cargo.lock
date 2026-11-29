@@ -209,6 +209,7 @@ dependencies = [
  "kajiya-asset",
  "kajiya-simple",
  "log",
+ "png",
  "serde",
  "serde_json",
  "ureq",
