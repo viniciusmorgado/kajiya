@@ -1,0 +1,16 @@
+[package]
+name = "hello"
+description = "Minimal kajiya application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kajiya = { path = "../../lib/kajiya" }
+kajiya-asset = { path = "../../lib/kajiya-asset" }
+kajiya-simple = { path = "../../lib/kajiya-simple" }
+
+anyhow = "1.0"

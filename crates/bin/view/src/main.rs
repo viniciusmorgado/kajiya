@@ -1,0 +1,117 @@
+mod camera;
+mod gui;
+mod keymap;
+mod misc;
+mod opt;
+mod persisted;
+mod runtime;
+mod scene;
+mod sequence;
+
+use clap::Parser as _;
+use kajiya_simple::*;
+use opt::Opt;
+use persisted::{MeshSource, PersistedState, SceneElementTransform, SceneState};
+use runtime::RuntimeState;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+struct AppState {
+    persisted: PersistedState,
+    runtime: RuntimeState,
+    kajiya: SimpleMainLoop,
+}
+
+impl AppState {
+    fn new(mut persisted: PersistedState, opt: &Opt) -> anyhow::Result<Self> {
+        let mut kajiya = SimpleMainLoop::builder()
+            .resolution([opt.width, opt.height])
+            .vsync(!opt.no_vsync)
+            .graphics_debugging(opt.graphics_debugging)
+            .physical_device_index(opt.physical_device_index)
+            .temporal_upsampling(opt.temporal_upsampling)
+            .ray_tracing(!opt.no_ray_tracing)
+            .default_log_level(log::LevelFilter::Info)
+            .fullscreen(opt.fullscreen.then_some(FullscreenMode::Exclusive))
+            .build(
+                WindowAttributes::default()
+                    .with_title("kajiya")
+                    .with_decorations(!opt.no_window_decorations),
+            )?;
+
+        let runtime = RuntimeState::new(&mut persisted, &mut kajiya.world_renderer, opt);
+
+        Ok(Self {
+            persisted,
+            runtime,
+            kajiya,
+        })
+    }
+
+    fn load_scene(&mut self, scene_path: &Path) -> anyhow::Result<()> {
+        self.runtime.load_scene(
+            &mut self.persisted,
+            &mut self.kajiya.world_renderer,
+            scene_path,
+        )
+    }
+
+    fn add_standalone_mesh(&mut self, path: PathBuf, mesh_scale: f32) -> anyhow::Result<()> {
+        self.runtime.add_mesh_instance(
+            &mut self.persisted,
+            &mut self.kajiya.world_renderer,
+            MeshSource::File(path),
+            SceneElementTransform {
+                position: Vec3::ZERO,
+                rotation_euler_degrees: Vec3::ZERO,
+                scale: Vec3::splat(mesh_scale),
+            },
+        )
+    }
+
+    fn run(self) -> anyhow::Result<PersistedState> {
+        let Self {
+            mut persisted,
+            mut runtime,
+            kajiya,
+        } = self;
+
+        kajiya.run(|ctx| runtime.frame(ctx, &mut persisted))?;
+
+        Ok(persisted)
+    }
+}
+
+const APP_STATE_CONFIG_FILE_PATH: &str = "view_state.ron";
+
+fn main() -> anyhow::Result<()> {
+    let opt = Opt::parse();
+
+    let mut persisted: PersistedState = File::open(APP_STATE_CONFIG_FILE_PATH)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| Ok(ron::de::from_reader(file)?))
+        .unwrap_or_default();
+
+    // If supplying a new scene, clear the previous one.
+    if opt.scene.is_some() || opt.mesh.is_some() {
+        persisted.scene = SceneState::default();
+    }
+
+    let mut state = AppState::new(persisted, &opt)?;
+
+    if let Some(scene) = opt.scene.as_ref() {
+        state.load_scene(scene)?;
+    } else if let Some(mesh) = opt.mesh.as_ref() {
+        state.add_standalone_mesh(mesh.clone(), opt.mesh_scale)?;
+    }
+
+    let state = state.run()?;
+
+    ron::Options::default().to_io_writer_pretty(
+        File::create(APP_STATE_CONFIG_FILE_PATH)?,
+        &state,
+        ron::ser::PrettyConfig::default(),
+    )?;
+
+    Ok(())
+}
