@@ -96,8 +96,8 @@ pub const SPATIAL_RESOLVE_OFFSET_COUNT: usize = 16 * 4 * 8;
 #[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct RtrTraceConstants {
     pub gbuffer_tex_size: Vec4,
-    /// Non-zero: rough surfaces (roughness > 0.6) keep the diffuse GI
-    /// candidates instead of tracing reflection rays.
+    /// Non-zero: rough surfaces ([`rtr_reuses_rtdgi_rays`]) keep the diffuse
+    /// GI candidates instead of tracing reflection rays.
     pub reuse_rtdgi_rays: u32,
     pub pad: [u32; 3],
 }
@@ -117,9 +117,51 @@ pub struct SpatialResolveConstants {
     pub spatial_resolve_offsets: [IVec4; SPATIAL_RESOLVE_OFFSET_COUNT],
 }
 
+/// Roughness above which a dielectric pixel reuses the diffuse GI rays as
+/// its reflection candidates instead of tracing its own: its specular lobe
+/// is wide and dim (F0 0.04), so cosine-distributed rays sample it well.
+pub const RTR_REUSE_RTDGI_ROUGHNESS_DIELECTRIC: f32 = 0.4;
+
+/// The same limit for metals, whose specular is all there is (kajiya's
+/// single limit).
+pub const RTR_REUSE_RTDGI_ROUGHNESS_METAL: f32 = 0.6;
+
+/// Whether a pixel skips its reflection ray and reuses the diffuse GI
+/// candidates (with `reuse_rtdgi_rays` on): the roughness limit goes from
+/// [`RTR_REUSE_RTDGI_ROUGHNESS_DIELECTRIC`] to
+/// [`RTR_REUSE_RTDGI_ROUGHNESS_METAL`] with the metalness, since the
+/// specular contrast grows with it.
+pub fn rtr_reuses_rtdgi_rays(roughness: f32, metalness: f32) -> bool {
+    let limit = RTR_REUSE_RTDGI_ROUGHNESS_DIELECTRIC
+        + (RTR_REUSE_RTDGI_ROUGHNESS_METAL - RTR_REUSE_RTDGI_ROUGHNESS_DIELECTRIC)
+            * metalness.clamp(0.0, 1.0);
+    roughness > limit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rough_dielectrics_reuse_diffuse_rays_before_metals() {
+        // Metals keep the former single limit.
+        assert!(!rtr_reuses_rtdgi_rays(0.6, 1.0));
+        assert!(rtr_reuses_rtdgi_rays(0.61, 1.0));
+        // Dielectrics reuse earlier.
+        assert!(rtr_reuses_rtdgi_rays(0.5, 0.0));
+        assert!(!rtr_reuses_rtdgi_rays(0.5, 1.0));
+        assert!(!rtr_reuses_rtdgi_rays(0.3, 0.0));
+        // Monotone in roughness, for any metalness.
+        for m in [0.0, 0.25, 0.5, 1.0] {
+            let mut reused = false;
+            for i in 0..=100 {
+                let now = rtr_reuses_rtdgi_rays(i as f32 / 100.0, m);
+                assert!(now || !reused, "metalness {m}, roughness {i}%");
+                reused = now;
+            }
+            assert!(reused);
+        }
+    }
 
     #[test]
     fn ray_origin_round_trips() {
