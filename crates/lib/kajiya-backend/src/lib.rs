@@ -78,7 +78,7 @@ pub use pipeline::{
     DescriptorSetLayoutOpts, DescriptorSetOpts, RasterPipeline, RasterPipelineDesc,
     RayTracingPipelineDesc, ShaderStage, VertexAttribute,
 };
-pub use profiler::{CommandStats, GpuFrameProfile, GpuScope, GpuScopeTime};
+pub use profiler::{CommandStats, FrameEvents, GpuFrameProfile, GpuScope, GpuScopeTime};
 pub use ray_tracing::{RayTracingAcceleration, RayTracingPipeline};
 pub use sampler::{AddressMode, Filter, MipmapMode, SamplerDesc};
 pub use shader::{

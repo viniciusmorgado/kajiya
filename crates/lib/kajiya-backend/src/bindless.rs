@@ -168,6 +168,7 @@ impl Drop for PersistentDescriptorSet {
         // Long-lived sets are only dropped at shutdown or on a rebuild; wait
         // for the GPU rather than tracking the last use.
         unsafe {
+            self.device.profiling.events.wait_idle();
             let _ = self.device.raw.device_wait_idle();
             self.device.raw.destroy_descriptor_pool(self.pool, None);
             self.device

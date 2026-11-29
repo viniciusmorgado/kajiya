@@ -407,6 +407,7 @@ impl Device {
         mut desc: ImageDesc,
         initial_data: &[ImageSubResourceData<'_>],
     ) -> Result<Image> {
+        self.profiling.events.image_created();
         if !initial_data.is_empty() {
             desc.usage |= ImageUsage::TRANSFER_DST;
         }
