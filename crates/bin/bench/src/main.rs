@@ -266,8 +266,7 @@ impl Bench {
 
         // The first measured frame's time includes the warm-up's last one.
         if measuring && k > 0 && !std::mem::take(&mut self.skip_next_sample) {
-            self.collector
-                .add(frame_ms, stats.commands, stats.gpu.as_ref());
+            self.collector.add(k - 1, frame_ms, stats);
         }
         if k == 0 {
             self.info.output_extent = output_extent;
@@ -441,7 +440,12 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
         // a fixed step, so headless runs render the same images every time.
         let dt = SIMULATED_DT;
 
+        let app_start = Instant::now();
         let (desc, done) = bench.frame(&mut world, &stats, render_extent, output_extent);
+        let mut cpu = CpuFrameTimes {
+            frame_fn_ms: elapsed_ms(app_start),
+            ..Default::default()
+        };
 
         // A capture in motion, or, during a ghosting test, the settled frame
         // and the one after it.
@@ -454,6 +458,7 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
 
         let mut recorded: anyhow::Result<()> = Ok(());
         let mut exported = None;
+        let prepare_start = Instant::now();
         graph.prepare_frame(|rg| {
             recorded = (|| {
                 let image = world.prepare_render_graph(rg, &desc)?;
@@ -465,6 +470,7 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
                 Ok(())
             })();
         })?;
+        cpu.prepare_ms = elapsed_ms(prepare_start);
         if let Err(err) = recorded {
             graph.discard_prepared_frame();
             return Err(err);
@@ -477,6 +483,9 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
         stats.commands = output.stats;
         stats.gpu = device.last_gpu_profile();
         stats.frame_index += 1;
+        cpu.draw = output.cpu;
+        stats.cpu = cpu;
+        stats.gpu_frame = output.gpu_frame;
 
         let captured = match (capture_frame, exported) {
             (Some(_), Some(exported)) => {
@@ -558,6 +567,8 @@ fn run_headless(opt: &Opt, gltf_path: &std::path::Path) -> anyhow::Result<()> {
                 }
             }
         }
+
+        stats.events = device.take_frame_events();
 
         let done_frames = stats.frame_index as u32;
         if done_frames * 10 >= next_progress * total {
@@ -684,4 +695,8 @@ fn driver_version(vendor_id: u32, version: u32) -> String {
             version & 0xfff
         )
     }
+}
+
+fn elapsed_ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
 }

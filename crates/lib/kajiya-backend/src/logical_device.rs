@@ -400,6 +400,7 @@ impl Device {
 
         let profiling = Profiling {
             counters: Default::default(),
+            events: Default::default(),
             gpu: GpuProfiler::new(
                 &raw,
                 &limits,
@@ -614,7 +615,9 @@ impl Device {
         let mut cb = self.begin_command_buffer()?;
         let result = record(&mut cb)?;
         let value = self.submit(cb, &[], &[])?;
+        let wait_start = std::time::Instant::now();
         self.wait_for_submission(value)?;
+        self.profiling.events.setup_submit(wait_start.elapsed());
         Ok(result)
     }
 
@@ -631,6 +634,7 @@ impl Device {
     }
 
     pub fn wait_idle(&self) -> Result<()> {
+        self.profiling.events.wait_idle();
         let _queue = self.queue_lock.lock().unwrap();
         unsafe { self.raw.device_wait_idle()? };
         Ok(())

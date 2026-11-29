@@ -180,6 +180,7 @@ impl Device {
     }
 
     fn create_buffer_raw(self: &Arc<Self>, desc: BufferDesc, name: &str) -> Result<Buffer> {
+        self.profiling.events.buffer_created();
         let mut usage = convert::buffer_usage(desc.usage);
         // Every buffer can be addressed; the renderer relies on it widely.
         if desc.memory_location == MemoryLocation::GpuOnly

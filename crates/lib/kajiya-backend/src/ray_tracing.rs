@@ -350,6 +350,7 @@ impl Device {
         self: &Arc<Self>,
         desc: &RayTracingPipelineDesc,
     ) -> Result<RayTracingPipeline> {
+        self.profiling.events.pipeline_created();
         let rt = self.ray_tracing_ext()?;
         if desc.raygen.is_empty() || desc.miss.is_empty() {
             return Err(BackendError::InvalidPipeline(

@@ -5,10 +5,11 @@ use crate::input::InputEvent;
 use anyhow::Context as _;
 use kajiya::backend::instance::InstanceDesc;
 use kajiya::backend::{
-    CommandStats, Device, DeviceDesc, GpuFrameProfile, Instance, Surface, Swapchain, SwapchainDesc,
+    CommandStats, Device, DeviceDesc, FrameEvents, GpuFrameProfile, Instance, Surface, Swapchain,
+    SwapchainDesc,
 };
 use kajiya::passes::output::final_blit;
-use kajiya::rg::Renderer;
+use kajiya::rg::{DrawFrameTimes, Renderer};
 use kajiya::{WorldFrameDesc, WorldRenderer, WorldRendererOptions};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -66,6 +67,17 @@ pub struct FrameStats {
     pub gpu: Option<GpuFrameProfile>,
     /// Frames presented so far.
     pub frame_index: u64,
+    pub cpu: CpuFrameTimes,
+    pub events: FrameEvents,
+    pub gpu_frame: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuFrameTimes {
+    pub frame_fn_ms: f64,
+    pub egui_ms: f64,
+    pub prepare_ms: f64,
+    pub draw: DrawFrameTimes,
 }
 
 pub enum FullscreenMode {
@@ -485,6 +497,14 @@ where
         #[cfg(feature = "egui")]
         egui.ctx.begin_pass(egui.winit.take_egui_input(&window));
 
+        let mut cpu = CpuFrameTimes::default();
+        let mut step = Instant::now();
+        let mut lap = |slot: &mut f64| {
+            let now = Instant::now();
+            *slot = (now - step).as_secs_f64() * 1000.0;
+            step = now;
+        };
+
         let frame_desc = (self.frame_fn)(FrameContext {
             dt_filtered,
             render_extent: self.render_extent,
@@ -497,6 +517,7 @@ where
             exit: &self.exit,
         });
         self.events.clear();
+        lap(&mut cpu.frame_fn_ms);
 
         #[cfg(feature = "egui")]
         let (primitives, pixels_per_point) = {
@@ -509,6 +530,8 @@ where
                 output.pixels_per_point,
             )
         };
+        #[cfg(feature = "egui")]
+        lap(&mut cpu.egui_ms);
 
         let swapchain = state
             .swapchain
@@ -531,6 +554,7 @@ where
                 Ok(())
             })();
         })?;
+        lap(&mut cpu.prepare_ms);
         if let Err(err) = recorded {
             self.graph.discard_prepared_frame();
             let text = format!("{err:#}");
@@ -554,6 +578,10 @@ where
                 self.stats.commands = output.stats;
                 self.stats.gpu = self.device.last_gpu_profile();
                 self.stats.frame_index += 1;
+                cpu.draw = output.cpu;
+                self.stats.cpu = cpu;
+                self.stats.events = self.device.take_frame_events();
+                self.stats.gpu_frame = output.gpu_frame;
                 Ok(())
             }
             Err(err) if err.is_swapchain_out_of_date() => {

@@ -77,6 +77,61 @@ impl CommandCounters {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameEvents {
+    pub setup_submits: u64,
+    pub setup_wait_ms: f64,
+    pub wait_idles: u64,
+    pub images_created: u64,
+    pub buffers_created: u64,
+    pub pipelines_created: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct EventCounters {
+    setup_submits: AtomicU64,
+    setup_wait_ns: AtomicU64,
+    wait_idles: AtomicU64,
+    images_created: AtomicU64,
+    buffers_created: AtomicU64,
+    pipelines_created: AtomicU64,
+}
+
+impl EventCounters {
+    pub(crate) fn setup_submit(&self, wait: std::time::Duration) {
+        self.setup_submits.fetch_add(1, Ordering::Relaxed);
+        self.setup_wait_ns
+            .fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn wait_idle(&self) {
+        self.wait_idles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn image_created(&self) {
+        self.images_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn buffer_created(&self) {
+        self.buffers_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pipeline_created(&self) {
+        self.pipelines_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> FrameEvents {
+        FrameEvents {
+            setup_submits: self.setup_submits.swap(0, Ordering::Relaxed),
+            setup_wait_ms: self.setup_wait_ns.swap(0, Ordering::Relaxed) as f64 * 1e-6,
+            wait_idles: self.wait_idles.swap(0, Ordering::Relaxed),
+            images_created: self.images_created.swap(0, Ordering::Relaxed),
+            buffers_created: self.buffers_created.swap(0, Ordering::Relaxed),
+            pipelines_created: self.pipelines_created.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
 /// GPU time of one scope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuScopeTime {
@@ -87,6 +142,7 @@ pub struct GpuScopeTime {
 /// GPU times of one frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuFrameProfile {
+    pub frame: u64,
     /// Scopes in recording order.
     pub scopes: Vec<GpuScopeTime>,
     /// Sum of the scope times.
@@ -99,6 +155,7 @@ pub struct GpuFrameProfile {
 
 struct Slot {
     names: Vec<String>,
+    frame: u64,
     /// Queries written by the frame that used this slot last.
     used: u32,
 }
@@ -111,6 +168,7 @@ pub(crate) struct GpuProfiler {
     period_ns: f64,
     valid_mask: u64,
     last: Option<GpuFrameProfile>,
+    next_frame: u64,
 }
 
 impl GpuProfiler {
@@ -138,6 +196,7 @@ impl GpuProfiler {
             slots: (0..slot_count)
                 .map(|_| Slot {
                     names: Vec::new(),
+                    frame: 0,
                     used: 0,
                 })
                 .collect(),
@@ -145,6 +204,7 @@ impl GpuProfiler {
             period_ns: limits.timestamp_period as f64,
             valid_mask,
             last: None,
+            next_frame: 0,
         })
     }
 
@@ -173,7 +233,10 @@ impl GpuProfiler {
         }
         .ok()?;
 
-        let mut profile = GpuFrameProfile::default();
+        let mut profile = GpuFrameProfile {
+            frame: self.slots[slot].frame,
+            ..Default::default()
+        };
         let mut first = None;
         let mut last = None;
         for (i, name) in self.slots[slot].names.iter().enumerate() {
@@ -203,6 +266,7 @@ impl GpuProfiler {
 
 pub(crate) struct Profiling {
     pub(crate) counters: CommandCounters,
+    pub(crate) events: EventCounters,
     pub(crate) gpu: Option<Mutex<GpuProfiler>>,
 }
 
@@ -210,6 +274,10 @@ impl Device {
     /// The commands recorded since the previous call.
     pub fn take_command_stats(&self) -> CommandStats {
         self.profiling.counters.take()
+    }
+
+    pub fn take_frame_events(&self) -> FrameEvents {
+        self.profiling.events.take()
     }
 
     /// Whether GPU timestamps are supported.
@@ -220,18 +288,20 @@ impl Device {
     /// Starts recording timestamps into `slot` (modulo the slot count).
     /// The previous submission that used the slot must have finished; its
     /// results become [`Self::last_gpu_profile`].
-    pub fn begin_profiler_frame(&self, slot: usize) {
-        let Some(gpu) = &self.profiling.gpu else {
-            return;
-        };
+    pub fn begin_profiler_frame(&self, slot: usize) -> Option<u64> {
+        let gpu = self.profiling.gpu.as_ref()?;
         let mut gpu = gpu.lock().unwrap();
         let slot = slot % gpu.slots.len();
         if let Some(profile) = gpu.read_slot(&self.raw, slot) {
             gpu.last = Some(profile);
         }
+        let frame = gpu.next_frame;
+        gpu.next_frame += 1;
         gpu.slots[slot].names.clear();
         gpu.slots[slot].used = 0;
+        gpu.slots[slot].frame = frame;
         gpu.current = Some(slot);
+        Some(frame)
     }
 
     /// GPU times of the latest frame whose results were read back.

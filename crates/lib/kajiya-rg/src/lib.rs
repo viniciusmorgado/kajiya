@@ -100,7 +100,7 @@ pub use hl::*;
 pub use pass_api::*;
 pub use pass_builder::*;
 pub use pipeline_cache::{PipelineCache, PredefinedDescriptorSet};
-pub use renderer::{FrameConstantsLayout, FrameOutput, Renderer};
+pub use renderer::{DrawFrameTimes, FrameConstantsLayout, FrameOutput, Renderer};
 pub use resource::*;
 pub use resource_registry::ResourceRegistry;
 pub use sync::{PassResourceAccessSyncType, PassResourceAccessType};

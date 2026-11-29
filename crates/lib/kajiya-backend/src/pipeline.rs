@@ -502,6 +502,7 @@ impl Device {
         self: &Arc<Self>,
         desc: &ComputePipelineDesc,
     ) -> Result<ComputePipeline> {
+        self.profiling.events.pipeline_created();
         let module = self.shader_module_info(&desc.source.entry)?;
         if module.stage != ShaderStage::Compute {
             return Err(BackendError::InvalidPipeline(format!(
@@ -556,6 +557,7 @@ impl Device {
         self: &Arc<Self>,
         desc: &RasterPipelineDesc,
     ) -> Result<RasterPipeline> {
+        self.profiling.events.pipeline_created();
         let vs = self.shader_module_info(&desc.vertex.entry)?;
         let fs = self.shader_module_info(&desc.fragment.entry)?;
         if vs.stage != ShaderStage::Vertex || fs.stage != ShaderStage::Fragment {
