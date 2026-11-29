@@ -279,6 +279,8 @@ pub fn select_triangle_light(
         distance: 0.0,
         contribution: Vec3::ZERO,
     };
+    // Never read past the end of the light buffer, whatever the count says.
+    let count = count.min(lights.len() as u32);
     if count == 0 {
         return selection;
     }
@@ -319,8 +321,10 @@ pub fn select_triangle_light(
             let to_psa_metric = dir.dot(normal).max(0.0) * dir.dot(-sample.normal).max(0.0) / dist2;
             let unoccluded = light.radiance() * to_psa_metric;
             let target = luminance(unoccluded);
-            if target > 0.0 {
-                let weight = target / (index_pmf * sample.pdf.value);
+            // Degenerate triangles (zero area) have an infinite pdf and a NaN
+            // normal: their weight is zero or NaN, and they are skipped.
+            let weight = target / (index_pmf * sample.pdf.value);
+            if target > 0.0 && weight > 0.0 && weight.is_finite() {
                 weight_sum += weight;
                 if pick * weight_sum < weight {
                     selected_target = target;
@@ -339,6 +343,9 @@ pub fn select_triangle_light(
         let normalization = if every_light { 1.0 } else { candidates as f32 };
         selection.contribution =
             selected_unoccluded * (weight_sum / normalization / selected_target);
+        if !selection.contribution.is_finite() {
+            selection.contribution = Vec3::ZERO;
+        }
     }
     selection
 }
@@ -522,5 +529,29 @@ mod tests {
             let s = select_triangle_light(&lights, 8, Vec3::ZERO, -Vec3::Y, &mut rng);
             assert_eq!(s.contribution, Vec3::ZERO);
         }
+    }
+
+    #[test]
+    fn ris_selection_skips_degenerate_lights() {
+        let mut lights = ceiling_lights(6);
+        // A zero-area triangle (all vertices equal) and a collinear one.
+        lights.push(TriangleLight {
+            verts: [[0.0, 2.0, 0.0]; 3],
+            radiance: [100.0; 3],
+        });
+        lights.push(TriangleLight {
+            verts: [[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0]],
+            radiance: [100.0; 3],
+        });
+        let (p, n) = (Vec3::new(0.3, 0.0, 0.2), Vec3::Y);
+        let mut rng = 3;
+        for _ in 0..10_000 {
+            let s = select_triangle_light(&lights, lights.len() as u32, p, n, &mut rng);
+            assert!(s.contribution.is_finite(), "{s:?}");
+            assert!(s.to_light_norm.is_finite(), "{s:?}");
+        }
+        // A count larger than the buffer is clamped to it.
+        let s = select_triangle_light(&lights[..2], 1000, p, n, &mut rng);
+        assert!(s.contribution.is_finite());
     }
 }

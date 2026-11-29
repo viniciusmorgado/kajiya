@@ -52,15 +52,16 @@ pub fn sample_triangle_lights(
     );
 
     let mut radiance = Vec3::ZERO;
-    if selection.contribution.cmpgt(Vec3::ZERO).any() {
+    let t_max = selection.distance - t_max_offset;
+    // Only valid rays: a light closer than the offsets (or any NaN) would make
+    // `t_max < t_min`, which the ray tracing API does not allow.
+    if selection.contribution.cmpgt(Vec3::ZERO).any()
+        && t_max > t_min
+        && selection.to_light_norm.is_finite()
+    {
         let is_shadowed = rt_is_shadowed(
             acceleration_structure,
-            RayDesc::new(
-                position,
-                selection.to_light_norm,
-                t_min,
-                selection.distance - t_max_offset,
-            ),
+            RayDesc::new(position, selection.to_light_norm, t_min, t_max),
             shadow_payload,
         );
         if !is_shadowed {
