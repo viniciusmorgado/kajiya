@@ -5,6 +5,7 @@ pub mod atomic;
 pub mod bindless;
 pub mod blue_noise;
 pub mod image;
+pub mod lights;
 pub mod rt;
 pub mod sync;
 pub mod unjitter_taa;
