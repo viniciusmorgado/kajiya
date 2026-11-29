@@ -1,24 +1,23 @@
-# Embark Contributor Guidelines
+# Contributor Guidelines
 
-Welcome! This project is created by the team at [Embark Studios](https://embark.games). We're glad you're interested in contributing! We welcome contributions from people of all backgrounds who are interested in making great software with us.
+Welcome! kajiya was created at Embark Studios and is now maintained
+independently. We're glad you're interested in contributing, and we welcome
+contributions from people of all backgrounds.
 
-At Embark, we aspire to empower everyone to create interactive experiences. To do this, we're exploring and pushing the boundaries of new technologies, and sharing our learnings with the open source community.
-
-If you have ideas for collaboration, email us at opensource@embark-studios.com.
-
-We're also hiring full-time engineers to work with us in Stockholm! Check out our current job postings [here](https://www.embark-studios.com/jobs).
+Questions, ideas and reports go to the
+[issue tracker](https://github.com/viniciusmorgado/kajiya/issues).
 
 ## Issues
 
 ### Feature Requests
 
-If you have ideas or how to improve our projects, you can suggest features by opening a GitHub issue. Make sure to include details about the feature or change, and describe any uses cases it would enable.
+If you have ideas or how to improve the project, you can suggest features by opening a GitHub issue. Make sure to include details about the feature or change, and describe any uses cases it would enable.
 
 Feature requests will be tagged as `enhancement` and their status will be updated in the comments of the issue.
 
 ### Bugs
 
-When reporting a bug or unexpected behaviour in a project, make sure your issue describes steps to reproduce the behaviour, including the platform you were using, what steps you took, and any error messages.
+When reporting a bug or unexpected behaviour, make sure your issue describes steps to reproduce the behaviour, including the platform and GPU you were using, what steps you took, and any error messages (running the viewer with `--graphics-debugging` adds the Vulkan validation messages).
 
 Reproducible bugs will be tagged as `bug` and their status will be updated in the comments of the issue.
 
@@ -40,7 +39,7 @@ You can comment on the issue to let others know you're interested in working on 
 
 2. Create a new feature branch.
 
-3. Make your changes. Ensure that there are no build errors by running the project with your changes locally.
+3. Make your changes. Ensure that there are no build errors by running the project with your changes locally, and that `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` pass.
 
 4. Open a pull request with a name and description of what you did. You can read more about working with pull requests on GitHub [here](https://help.github.com/en/articles/creating-a-pull-request-from-a-fork).
 
@@ -50,26 +49,12 @@ You can comment on the issue to let others know you're interested in working on 
 
 ### Rust
 
-You can read about our standards and recommendations for working with Rust [here](https://github.com/EmbarkStudios/rust-ecosystem/blob/main/guidelines.md).
-
-### Python
-
-We recommend following [PEP8 conventions](https://www.python.org/dev/peps/pep-0008/) when working with Python modules.
-
-### JavaScript & TypeScript
-
-We use [Prettier](https://prettier.io/) with the default settings to auto-format our JavaScript and TypeScript code.
+Format the code with `rustfmt` and keep `clippy` free of warnings. Shaders are Rust too: see [Working on Rust shaders](docs/rust-shaders.md). The project does not accept HLSL, GLSL or compiled SPIR-V.
 
 ## Licensing
 
-Unless otherwise specified, all Embark open source projects shall comply with the Rust standard licensing model (MIT + Apache 2.0) and are thereby licensed under a dual license, allowing licensees to choose either MIT OR Apache-2.0 at their option.
+kajiya complies with the Rust standard licensing model (MIT + Apache 2.0) and is thereby licensed under a dual license, allowing licensees to choose either MIT OR Apache-2.0 at their option.
 
-## Contributor Terms
+By providing a contribution, you confirm that it has been created by you and that you have the right to provide it under the Rust dual licence model (MIT + Apache 2.0). If you want to contribute something that is not your original creation, say so in the pull request, including details of its source and of any license or other restriction.
 
-Thank you for your interest in Embark Studios’ open source project. By providing a contribution (new or modified code, other input, feedback or suggestions etc.) you agree to these Contributor Terms.
-
-You confirm that each of your contributions has been created by you and that you are the copyright owner. You also confirm that you have the right to provide the contribution to us and that you do it under the Rust dual licence model (MIT + Apache 2.0).
-
-If you want to contribute something that is not your original creation, you may submit it to Embark Studios separately from any contribution, including details of its source and of any license or other restriction (such as related patents, trademarks,  agreements etc.)
-
-Please also note that our projects are released with a [Contributor Code of Conduct](CODE_OF_CONDUCT.md) to ensure that they are welcoming places for everyone to contribute. By participating in any Embark Studios open source project, you agree to keep to the Contributor Code of Conduct.
+Please also note that the project is released with a [Contributor Code of Conduct](CODE_OF_CONDUCT.md) to ensure that it is a welcoming place for everyone to contribute. By participating, you agree to keep to the Contributor Code of Conduct.
