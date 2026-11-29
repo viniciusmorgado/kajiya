@@ -15,7 +15,7 @@ use crate::shared::math::{get_uv_u, smoothstep};
 use crate::shared::passes::common::InputOutputExtentConstants;
 use crate::shared::prelude::*;
 use crate::util::image::Tex2d;
-use crate::util::unjitter_taa::{UnjitterSettings, sample_image_unjitter_taa};
+use crate::util::unjitter_taa::sample_image_unjitter_taa_two_scales;
 use spirv_std::{Image, Sampler, spirv};
 
 const TARGET_SAMPLE_COUNT: f32 = 8.0;
@@ -111,30 +111,22 @@ pub fn taa_cs(
     let input_size = input_tex_size.xy().as_ivec2();
     let sample_offset_pixels = frame_constants.view_constants.sample_offset_pixels;
 
-    let center_sample = sample_image_unjitter_taa(
+    // The sharp (`center`) and the blurry (`bcenter`, kernel scale 0.333)
+    // reconstructions of the new frame, from one fetch of the 3x3.
+    let (center_sample, bcenter_color, bcenter_coverage) = sample_image_unjitter_taa_two_scales(
         input_tex,
         input_size,
         ipx,
         output_tex_size.xy(),
         sample_offset_pixels,
-        UnjitterSettings::default().with_kernel_half_width_pixels(1),
-        input_remap,
-    );
-
-    let bcenter_sample = sample_image_unjitter_taa(
-        input_tex,
-        input_size,
-        ipx,
-        output_tex_size.xy(),
-        sample_offset_pixels,
-        UnjitterSettings::default().with_kernel_scale(0.333),
+        0.333,
         input_remap,
     );
 
     let mut center = center_sample.color.xyz();
     let mut coverage = center_sample.coverage;
 
-    let bcenter = bcenter_sample.color.xyz() / bcenter_sample.coverage;
+    let bcenter = bcenter_color.xyz() / bcenter_coverage;
 
     history = lerp3(history, bcenter, (1.0 - history_coverage).saturate());
     bhistory = lerp3(bhistory, bcenter, (1.0 - bhistory_coverage).saturate());
