@@ -12,7 +12,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,7 +38,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
 
       - name: install the shader toolchain
@@ -50,6 +50,18 @@ jobs:
       - name: install lavapipe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers vulkan-tools gdb
+
+      # mesa-vulkan-drivers also installs drivers for GPUs the runner does not
+      # have; loaded by the parallel tests' Vulkan instances, they crash the
+      # test process now and then. Only load lavapipe.
+      - name: use only lavapipe
+        if: runner.os == 'Linux'
+        run: |
+          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          echo "lavapipe ICD: $icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          # The older name of the same setting, for older Vulkan loaders.
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
 
       - name: show the Vulkan driver
         if: runner.os == 'Linux'
