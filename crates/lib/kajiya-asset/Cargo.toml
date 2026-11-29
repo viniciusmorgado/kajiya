@@ -1,0 +1,18 @@
+[package]
+name = "kajiya-asset"
+description = "glTF and environment map loading for kajiya"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+kajiya = { path = "../kajiya" }
+
+anyhow = "1.0"
+glam = { version = "0.34.3", features = ["bytemuck"] }
+gltf = { version = "1.4.1", features = ["KHR_texture_transform", "KHR_materials_emissive_strength", "import", "utils"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "exr", "tga", "bmp", "webp"] }
+log = "0.4.29"
+mikktspace = { version = "0.3.0", default-features = false, features = ["glam"] }
