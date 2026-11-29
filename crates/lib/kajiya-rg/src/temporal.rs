@@ -1,17 +1,21 @@
-use std::{
-    collections::{hash_map, HashMap},
-    sync::Arc,
-};
+//! Temporal resources: images and buffers that persist across frames under a
+//! string key (history buffers, accumulation targets, ...).
+//!
+//! A temporal resource moves through three states every frame:
+//! `Inert` (between frames, with the access it was left in) → `Imported`
+//! (taken by the graph being recorded) → `Exported` (the graph was compiled
+//! and will report its final access) → `Inert` again once the frame retired.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0).
 
-use anyhow::Context;
+use crate::error::RenderGraphError;
+use crate::graph::{ExportableGraphResource, RenderGraph, RetiredRenderGraph, TypeEquals};
+use crate::resource::{ExportedHandle, Handle, Resource, ResourceDesc};
+use kajiya_backend::{AccessType, Buffer, BufferDesc, Device, Image, ImageDesc};
+use std::collections::{HashMap, hash_map};
+use std::sync::Arc;
 
-use kajiya_backend::{vk_sync::AccessType, Device, Image, ImageDesc};
-
-use super::{
-    Buffer, BufferDesc, ExportableGraphResource, ExportedHandle, Handle, RenderGraph, Resource,
-    ResourceDesc, RetiredRenderGraph, TypeEquals,
-};
-
+/// A handle that may only be read.
 pub struct ReadOnlyHandle<ResType: Resource>(Handle<ResType>);
 
 impl<ResType: Resource> std::ops::Deref for ReadOnlyHandle<ResType> {
@@ -31,8 +35,8 @@ impl<ResType: Resource> From<Handle<ResType>> for ReadOnlyHandle<ResType> {
 #[derive(Hash, PartialEq, Eq, Debug, Clone)]
 pub struct TemporalResourceKey(String);
 
-impl<'a> From<&'a str> for TemporalResourceKey {
-    fn from(s: &'a str) -> Self {
+impl From<&str> for TemporalResourceKey {
+    fn from(s: &str) -> Self {
         TemporalResourceKey(String::from(s))
     }
 }
@@ -49,6 +53,15 @@ pub(crate) enum TemporalResource {
     Buffer(Arc<Buffer>),
 }
 
+impl TemporalResource {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Image(_) => "image",
+            Self::Buffer(_) => "buffer",
+        }
+    }
+}
+
 pub(crate) enum ExportedResourceHandle {
     Image(ExportedHandle<Image>),
     Buffer(ExportedHandle<Buffer>),
@@ -62,13 +75,17 @@ pub(crate) enum TemporalResourceState {
     Imported {
         resource: TemporalResource,
         handle: ExportableGraphResource,
+        /// The access at import time, to revert to if the frame never runs.
+        import_access: AccessType,
     },
     Exported {
         resource: TemporalResource,
         handle: ExportedResourceHandle,
+        import_access: AccessType,
     },
 }
 
+/// Temporal resources between frames.
 #[derive(Default)]
 pub struct TemporalRenderGraphState {
     pub(crate) resources: HashMap<TemporalResourceKey, TemporalResourceState>,
@@ -93,16 +110,27 @@ impl TemporalRenderGraphState {
                     ),
                     TemporalResourceState::Imported { .. }
                     | TemporalResourceState::Exported { .. } => {
-                        panic!("Not in inert state!")
+                        panic!("temporal resource {k:?} is still in use by a frame")
                     }
                 })
                 .collect(),
         }
     }
+
+    /// Number of temporal resources.
+    pub fn len(&self) -> usize {
+        self.resources.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.resources.is_empty()
+    }
 }
 
+/// Temporal state of a compiled graph, waiting for the frame to retire.
 pub struct ExportedTemporalRenderGraphState(pub(crate) TemporalRenderGraphState);
 
+/// A [`RenderGraph`] with access to temporal resources.
 pub struct TemporalRenderGraph {
     rg: RenderGraph,
     device: Arc<Device>,
@@ -132,18 +160,29 @@ impl TemporalRenderGraph {
         }
     }
 
-    pub fn device(&self) -> &Device {
-        self.device.as_ref()
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
+    /// Whether a temporal resource exists under `key` (taken this frame or
+    /// not). Callers use it to initialize a resource the first time it is
+    /// created: [`GetOrCreateTemporal::get_or_create_temporal`] leaves new
+    /// images undefined.
+    pub fn contains_temporal(&self, key: impl Into<TemporalResourceKey>) -> bool {
+        self.temporal_state.resources.contains_key(&key.into())
     }
 }
 
+/// Fetching (or creating) a temporal resource from a description.
 pub trait GetOrCreateTemporal<Desc: ResourceDesc> {
+    /// The resource stored under `key`, imported in the access it was left
+    /// in; created from `desc` on first use. Each key may be taken once per
+    /// frame. An existing resource is returned as is, even if `desc` changed.
     fn get_or_create_temporal(
         &mut self,
         key: impl Into<TemporalResourceKey>,
         desc: Desc,
-        //) -> anyhow::Result<Handle<Image>> {
-    ) -> anyhow::Result<Handle<<Desc as ResourceDesc>::Resource>>
+    ) -> Result<Handle<<Desc as ResourceDesc>::Resource>, RenderGraphError>
     where
         Desc: TypeEquals<Other = <<Desc as ResourceDesc>::Resource as Resource>::Desc>;
 }
@@ -153,62 +192,47 @@ impl GetOrCreateTemporal<ImageDesc> for TemporalRenderGraph {
         &mut self,
         key: impl Into<TemporalResourceKey>,
         desc: ImageDesc,
-        //) -> anyhow::Result<Handle<Image>> {
-    ) -> anyhow::Result<Handle<Image>> {
+    ) -> Result<Handle<Image>, RenderGraphError> {
         let key = key.into();
-
         match self.temporal_state.resources.entry(key.clone()) {
             hash_map::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
-
                 match state {
                     TemporalResourceState::Inert {
-                        resource,
+                        resource: TemporalResource::Image(image),
                         access_type,
                     } => {
-                        let resource = resource.clone();
-
-                        match &resource {
-                            TemporalResource::Image(image) => {
-                                let handle = self.rg.import(image.clone(), *access_type);
-
-                                *state = TemporalResourceState::Imported {
-                                    resource,
-                                    handle: ExportableGraphResource::Image(
-                                        handle.clone_unchecked(),
-                                    ),
-                                };
-
-                                Ok(handle)
-                            }
-                            TemporalResource::Buffer(_) => {
-                                anyhow::bail!(
-                                    "Resource {:?} is a buffer, but an image was requested",
-                                    key
-                                );
-                            }
-                        }
+                        let import_access = *access_type;
+                        let image = image.clone();
+                        let handle = self.rg.import(image.clone(), import_access);
+                        *state = TemporalResourceState::Imported {
+                            resource: TemporalResource::Image(image),
+                            handle: ExportableGraphResource::Image(handle.clone_unchecked()),
+                            import_access,
+                        };
+                        Ok(handle)
                     }
-                    TemporalResourceState::Imported { .. } => Err(anyhow::anyhow!(
-                        "Temporal resource already taken: {:?}",
-                        key
-                    )),
-                    TemporalResourceState::Exported { .. } => {
-                        unreachable!()
+                    TemporalResourceState::Inert { resource, .. } => {
+                        Err(RenderGraphError::TemporalResourceKindMismatch {
+                            key: key.0,
+                            requested: "image",
+                            actual: resource.kind(),
+                        })
+                    }
+                    TemporalResourceState::Imported { .. }
+                    | TemporalResourceState::Exported { .. } => {
+                        Err(RenderGraphError::TemporalResourceTaken(key.0))
                     }
                 }
             }
             hash_map::Entry::Vacant(entry) => {
-                let resource = Arc::new(
-                    self.device
-                        // TODO: Zero-init
-                        .create_image(desc, vec![])
-                        .with_context(|| format!("Creating image {:?}", desc))?,
-                );
+                // The contents start undefined; the first pass must write it.
+                let resource = Arc::new(self.device.create_image(desc, &[])?);
                 let handle = self.rg.import(resource.clone(), AccessType::Nothing);
                 entry.insert(TemporalResourceState::Imported {
                     resource: TemporalResource::Image(resource),
                     handle: ExportableGraphResource::Image(handle.clone_unchecked()),
+                    import_access: AccessType::Nothing,
                 });
                 Ok(handle)
             }
@@ -221,62 +245,48 @@ impl GetOrCreateTemporal<BufferDesc> for TemporalRenderGraph {
         &mut self,
         key: impl Into<TemporalResourceKey>,
         desc: BufferDesc,
-        //) -> anyhow::Result<Handle<Image>> {
-    ) -> anyhow::Result<Handle<Buffer>> {
+    ) -> Result<Handle<Buffer>, RenderGraphError> {
         let key = key.into();
-
         match self.temporal_state.resources.entry(key.clone()) {
             hash_map::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
-
                 match state {
                     TemporalResourceState::Inert {
-                        resource,
+                        resource: TemporalResource::Buffer(buffer),
                         access_type,
                     } => {
-                        let resource = resource.clone();
-
-                        match &resource {
-                            TemporalResource::Buffer(buffer) => {
-                                let handle = self.rg.import(buffer.clone(), *access_type);
-
-                                *state = TemporalResourceState::Imported {
-                                    resource,
-                                    handle: ExportableGraphResource::Buffer(
-                                        handle.clone_unchecked(),
-                                    ),
-                                };
-
-                                Ok(handle)
-                            }
-                            TemporalResource::Image(_) => {
-                                anyhow::bail!(
-                                    "Resource {:?} is an image, but a buffer was requested",
-                                    key
-                                );
-                            }
-                        }
+                        let import_access = *access_type;
+                        let buffer = buffer.clone();
+                        let handle = self.rg.import(buffer.clone(), import_access);
+                        *state = TemporalResourceState::Imported {
+                            resource: TemporalResource::Buffer(buffer),
+                            handle: ExportableGraphResource::Buffer(handle.clone_unchecked()),
+                            import_access,
+                        };
+                        Ok(handle)
                     }
-                    TemporalResourceState::Imported { .. } => Err(anyhow::anyhow!(
-                        "Temporal resource already taken: {:?}",
-                        key
-                    )),
-                    TemporalResourceState::Exported { .. } => {
-                        unreachable!()
+                    TemporalResourceState::Inert { resource, .. } => {
+                        Err(RenderGraphError::TemporalResourceKindMismatch {
+                            key: key.0,
+                            requested: "buffer",
+                            actual: resource.kind(),
+                        })
+                    }
+                    TemporalResourceState::Imported { .. }
+                    | TemporalResourceState::Exported { .. } => {
+                        Err(RenderGraphError::TemporalResourceTaken(key.0))
                     }
                 }
             }
             hash_map::Entry::Vacant(entry) => {
-                let resource = Arc::new(self.device.create_buffer(
-                    desc,
-                    &key.0,
-                    // Zero-init
-                    Some(vec![0; desc.size].as_slice()),
-                )?);
+                // Buffers start zeroed.
+                let zeros = vec![0u8; desc.size];
+                let resource = Arc::new(self.device.create_buffer(desc, &key.0, Some(&zeros))?);
                 let handle = self.rg.import(resource.clone(), AccessType::Nothing);
                 entry.insert(TemporalResourceState::Imported {
                     resource: TemporalResource::Buffer(resource),
                     handle: ExportableGraphResource::Buffer(handle.clone_unchecked()),
+                    import_access: AccessType::Nothing,
                 });
                 Ok(handle)
             }
@@ -285,34 +295,32 @@ impl GetOrCreateTemporal<BufferDesc> for TemporalRenderGraph {
 }
 
 impl TemporalRenderGraph {
+    /// Exports every temporal resource taken this frame (keeping its last
+    /// access), and returns the plain graph plus the state to retire later.
     pub fn export_temporal(self) -> (RenderGraph, ExportedTemporalRenderGraphState) {
         let mut rg = self.rg;
         let mut state = self.temporal_state;
 
         for state in state.resources.values_mut() {
-            match state {
-                TemporalResourceState::Inert { .. } => {
-                    // Nothing to do here
-                }
-                TemporalResourceState::Imported { resource, handle } => match handle {
-                    ExportableGraphResource::Image(handle) => {
-                        let handle = rg.export(handle.clone_unchecked(), AccessType::Nothing);
-                        *state = TemporalResourceState::Exported {
-                            resource: resource.clone(),
-                            handle: ExportedResourceHandle::Image(handle),
-                        }
-                    }
-                    ExportableGraphResource::Buffer(handle) => {
-                        let handle = rg.export(handle.clone_unchecked(), AccessType::Nothing);
-                        *state = TemporalResourceState::Exported {
-                            resource: resource.clone(),
-                            handle: ExportedResourceHandle::Buffer(handle),
-                        }
-                    }
-                },
-                TemporalResourceState::Exported { .. } => {
-                    unreachable!()
-                }
+            if let TemporalResourceState::Imported {
+                resource,
+                handle,
+                import_access,
+            } = state
+            {
+                let exported = match handle {
+                    ExportableGraphResource::Image(handle) => ExportedResourceHandle::Image(
+                        rg.export(handle.clone_unchecked(), AccessType::Nothing),
+                    ),
+                    ExportableGraphResource::Buffer(handle) => ExportedResourceHandle::Buffer(
+                        rg.export(handle.clone_unchecked(), AccessType::Nothing),
+                    ),
+                };
+                *state = TemporalResourceState::Exported {
+                    resource: resource.clone(),
+                    handle: exported,
+                    import_access: *import_access,
+                };
             }
         }
 
@@ -321,34 +329,50 @@ impl TemporalRenderGraph {
 }
 
 impl ExportedTemporalRenderGraphState {
+    /// Records the access every exported resource was left in by the frame.
     pub fn retire_temporal(self, rg: &RetiredRenderGraph) -> TemporalRenderGraphState {
         let mut state = self.0;
-
         for state in state.resources.values_mut() {
-            match state {
-                TemporalResourceState::Inert { .. } => {
-                    // Nothing to do here
-                }
-                TemporalResourceState::Imported { .. } => {
-                    unreachable!()
-                }
-                TemporalResourceState::Exported { resource, handle } => match handle {
-                    ExportedResourceHandle::Image(handle) => {
-                        *state = TemporalResourceState::Inert {
-                            resource: resource.clone(),
-                            access_type: rg.exported_resource(*handle).1,
-                        }
-                    }
-                    ExportedResourceHandle::Buffer(handle) => {
-                        *state = TemporalResourceState::Inert {
-                            resource: resource.clone(),
-                            access_type: rg.exported_resource(*handle).1,
-                        }
-                    }
-                },
+            if let TemporalResourceState::Exported {
+                resource, handle, ..
+            } = state
+            {
+                let access_type = match handle {
+                    ExportedResourceHandle::Image(handle) => rg.exported_resource(*handle).1,
+                    ExportedResourceHandle::Buffer(handle) => rg.exported_resource(*handle).1,
+                };
+                *state = TemporalResourceState::Inert {
+                    resource: resource.clone(),
+                    access_type,
+                };
             }
         }
+        state
+    }
 
+    /// The state as if the frame never ran: every resource keeps the access
+    /// it was imported with (resources created this frame are kept, with
+    /// undefined contents).
+    pub fn revert(self) -> TemporalRenderGraphState {
+        let mut state = self.0;
+        for state in state.resources.values_mut() {
+            if let TemporalResourceState::Exported {
+                resource,
+                import_access,
+                ..
+            }
+            | TemporalResourceState::Imported {
+                resource,
+                import_access,
+                ..
+            } = state
+            {
+                *state = TemporalResourceState::Inert {
+                    resource: resource.clone(),
+                    access_type: *import_access,
+                };
+            }
+        }
         state
     }
 }

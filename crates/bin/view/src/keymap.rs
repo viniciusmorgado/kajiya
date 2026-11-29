@@ -1,12 +1,7 @@
-use anyhow::{anyhow, Context};
-use kajiya_simple::{KeyMap, KeyboardMap, VirtualKeyCode, VirtualKeyCode::*};
+use anyhow::{Context, anyhow};
+use kajiya_simple::{KeyCode, KeyCode::*, KeyMap, KeyboardMap};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{canonicalize, File},
-    io::Read,
-    path::PathBuf,
-};
-use toml::from_str;
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct KeymapConfig {
@@ -20,22 +15,14 @@ pub struct KeymapConfig {
 impl KeymapConfig {
     pub(crate) fn load(path: &Option<PathBuf>) -> anyhow::Result<Self> {
         let path = path.clone().unwrap_or("keymap.toml".into());
-        let path = canonicalize(path).with_context(|| {
-            "Failed to find keymap.toml. Make sure it is in the same directory as the executable."
+        let path = std::fs::canonicalize(&path).with_context(|| {
+            format!("Failed to find {path:?}. Run the viewer from the directory that has it.")
         })?;
-
-        let mut keymap_file = File::open(path).with_context(|| "Failed to open keymap.toml")?;
-
-        let mut buffer = String::new();
-        keymap_file
-            .read_to_string(&mut buffer)
-            .with_context(|| "Failed to read keymap.toml")?;
+        let buffer =
+            std::fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
 
         // Don't use anyhow context here because it doesn't show the parsing error.
-        let keymap = from_str(&buffer)
-            .map_err(|e| anyhow!("Failed to parse keymap.toml: {}", e.to_string()))?;
-
-        Ok(keymap)
+        toml::from_str(&buffer).map_err(|e| anyhow!("Failed to parse {:?}: {}", path, e))
     }
 }
 
@@ -55,50 +42,50 @@ impl From<Movement> for KeyboardMap {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Movement {
-    forward: VirtualKeyCode,
-    backward: VirtualKeyCode,
-    left: VirtualKeyCode,
-    right: VirtualKeyCode,
-    up: VirtualKeyCode,
-    down: VirtualKeyCode,
-    boost: VirtualKeyCode,
-    slow: VirtualKeyCode,
+    forward: KeyCode,
+    backward: KeyCode,
+    left: KeyCode,
+    right: KeyCode,
+    up: KeyCode,
+    down: KeyCode,
+    boost: KeyCode,
+    slow: KeyCode,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Ui {
-    pub toggle: VirtualKeyCode,
+    pub toggle: KeyCode,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Sequencer {
-    pub add_keyframe: VirtualKeyCode,
-    pub play: VirtualKeyCode,
+    pub add_keyframe: KeyCode,
+    pub play: KeyCode,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Rendering {
-    pub switch_to_reference_path_tracing: VirtualKeyCode,
-    pub reset_path_tracer: VirtualKeyCode,
-    pub light_enable_emissive: VirtualKeyCode,
+    pub switch_to_reference_path_tracing: KeyCode,
+    pub reset_path_tracer: KeyCode,
+    pub light_enable_emissive: KeyCode,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Misc {
-    pub print_camera_transform: VirtualKeyCode,
+    pub print_camera_transform: KeyCode,
 }
 
 impl Default for Movement {
     fn default() -> Self {
         Self {
-            forward: W,
-            backward: S,
-            left: A,
-            right: D,
-            up: E,
-            down: Q,
-            boost: LShift,
-            slow: LControl,
+            forward: KeyW,
+            backward: KeyS,
+            left: KeyA,
+            right: KeyD,
+            up: KeyQ,
+            down: KeyE,
+            boost: ShiftLeft,
+            slow: ControlLeft,
         }
     }
 }
@@ -112,8 +99,8 @@ impl Default for Ui {
 impl Default for Sequencer {
     fn default() -> Self {
         Self {
-            add_keyframe: K,
-            play: P,
+            add_keyframe: KeyK,
+            play: KeyP,
         }
     }
 }
@@ -122,8 +109,8 @@ impl Default for Rendering {
     fn default() -> Self {
         Self {
             switch_to_reference_path_tracing: Space,
-            reset_path_tracer: Back,
-            light_enable_emissive: L,
+            reset_path_tracer: Backspace,
+            light_enable_emissive: KeyL,
         }
     }
 }
@@ -131,7 +118,7 @@ impl Default for Rendering {
 impl Default for Misc {
     fn default() -> Self {
         Self {
-            print_camera_transform: C,
+            print_camera_transform: KeyC,
         }
     }
 }

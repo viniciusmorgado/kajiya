@@ -1,32 +1,26 @@
 [package]
 name = "kajiya-simple"
-version = "0.1.0"
-edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+description = "A window and main loop for kajiya applications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 kajiya = { path = "../kajiya" }
-kajiya-imgui = { path = "../kajiya-imgui", optional = true }
+kajiya-egui = { path = "../kajiya-egui", optional = true }
 
 anyhow = "1.0"
-glam = { version = "0.22", features = ["serde"] }
-log = "0.4"
-puffin = { version = "0.11.0" }
-turbosloth = { git = "https://github.com/h3r2tic/turbosloth.git", rev = "92030af" }
-winit = "0.25"
+env_logger = "0.11"
+glam = { version = "0.34.3", features = ["bytemuck"] }
+log = "0.4.29"
+winit = "0.30.13"
 
-puffin_http = { version = "0.8.0", optional = true }
-imgui = { version = "0.7", optional = true }
+egui = { version = "0.37.0", features = ["default_fonts"], optional = true }
+egui-winit = { version = "0.37.0", default-features = false, optional = true }
 
 [features]
-dear-imgui = [
-    "imgui",
-    "kajiya-imgui",
-]
-puffin-server = [
-    "puffin_http",
-]
-winit_serde = [
-    "winit/serde",
-]
+default = []
+egui = ["dep:egui", "dep:egui-winit", "dep:kajiya-egui"]
+serde = ["winit/serde", "glam/serde"]

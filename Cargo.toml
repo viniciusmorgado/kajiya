@@ -1,38 +1,32 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
-    "crates/bin/bake",
+    "crates/bin/bench",
     "crates/bin/hello",
     "crates/bin/view",
 
     "crates/lib/kajiya-asset",
-    "crates/lib/kajiya-asset-pipe",
     "crates/lib/kajiya-backend",
-    "crates/lib/kajiya-imgui",
+    "crates/lib/kajiya-egui",
     "crates/lib/kajiya-rg",
+    "crates/lib/kajiya-shared",
     "crates/lib/kajiya-simple",
     "crates/lib/kajiya",
-    "crates/lib/rust-shaders",
-    "crates/lib/rust-shaders-shared",
-
-    "crates/lib/ash-imgui",
 ]
 
+# The shader crate and its builder use the nightly toolchain Rust-GPU needs,
+# so each is a workspace of its own.
 exclude = [
-    "crates/bin/rust-shader-builder",
-    "crates/lib/ngx_dlss"
+    "crates/lib/kajiya-shaders",
+    "crates/lib/kajiya-shader-builder",
 ]
 
-[patch.crates-io]
-# Official ray-tracing extensions
-rspirv = { git = "https://github.com/gfx-rs/rspirv.git", rev = "dae552c" }
-spirv_headers = { git = "https://github.com/gfx-rs/rspirv.git", rev = "dae552c" }
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Vinicius Morgado", "kajiya contributors"]
+repository = "https://github.com/viniciusmorgado/kajiya"
 
 [profile.release]
 debug = 1
-
-#[patch."https://github.com/h3r2tic/rspirv-reflect"]
-#rspirv-reflect = { path = "../rspirv-reflect" }
-
-#[patch."https://github.com/h3r2tic/gpu-profiler.git"]
-#gpu-profiler = { path = "../gpu_profiler", features = ["use-ash"] }

@@ -1,3 +1,4 @@
+mod camera;
 mod gui;
 mod keymap;
 mod misc;
@@ -7,17 +8,13 @@ mod runtime;
 mod scene;
 mod sequence;
 
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
-
+use clap::Parser as _;
 use kajiya_simple::*;
-use opt::*;
-use persisted::*;
-use runtime::*;
-
-use structopt::StructOpt;
+use opt::Opt;
+use persisted::{MeshSource, PersistedState, SceneElementTransform, SceneState};
+use runtime::RuntimeState;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
 struct AppState {
     persisted: PersistedState,
@@ -33,12 +30,12 @@ impl AppState {
             .graphics_debugging(opt.graphics_debugging)
             .physical_device_index(opt.physical_device_index)
             .temporal_upsampling(opt.temporal_upsampling)
+            .ray_tracing(!opt.no_ray_tracing)
             .default_log_level(log::LevelFilter::Info)
             .fullscreen(opt.fullscreen.then_some(FullscreenMode::Exclusive))
             .build(
-                WindowBuilder::new()
+                WindowAttributes::default()
                     .with_title("kajiya")
-                    .with_resizable(false)
                     .with_decorations(!opt.no_window_decorations),
             )?;
 
@@ -88,12 +85,10 @@ impl AppState {
 const APP_STATE_CONFIG_FILE_PATH: &str = "view_state.ron";
 
 fn main() -> anyhow::Result<()> {
-    set_vfs_mount_point("/meshes", "assets/meshes");
-
-    let opt = Opt::from_args();
+    let opt = Opt::parse();
 
     let mut persisted: PersistedState = File::open(APP_STATE_CONFIG_FILE_PATH)
-        .map_err(|err| anyhow::anyhow!(err))
+        .map_err(anyhow::Error::from)
         .and_then(|file| Ok(ron::de::from_reader(file)?))
         .unwrap_or_default();
 
@@ -112,10 +107,10 @@ fn main() -> anyhow::Result<()> {
 
     let state = state.run()?;
 
-    ron::ser::to_writer_pretty(
+    ron::Options::default().to_io_writer_pretty(
         File::create(APP_STATE_CONFIG_FILE_PATH)?,
         &state,
-        Default::default(),
+        ron::ser::PrettyConfig::default(),
     )?;
 
     Ok(())

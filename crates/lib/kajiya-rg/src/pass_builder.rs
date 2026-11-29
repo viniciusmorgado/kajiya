@@ -1,69 +1,94 @@
-use crate::{PassResourceAccessSyncType, RenderPassApi};
+//! Declaring a pass: its resource accesses, pipelines and render closure.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0).
 
-use super::{
-    graph::{
-        PassResourceAccessType, PassResourceRef, RecordedPass, RenderGraph, RgComputePipeline,
-        RgComputePipelineHandle, RgRasterPipeline, RgRasterPipelineHandle, RgRtPipeline,
-        RgRtPipelineHandle, TypeEquals,
-    },
-    resource::*,
+use crate::error::RenderGraphError;
+use crate::graph::{
+    PassResourceRef, RecordedPass, RenderGraph, RgComputePipelineHandle, RgRasterPipelineHandle,
+    RgRtPipelineHandle, TypeEquals,
 };
+use crate::pass_api::RenderPassApi;
+use crate::resource::*;
+use crate::sync::{PassResourceAccessSyncType, PassResourceAccessType};
+use kajiya_backend::{AccessType, ComputePipelineDesc, RasterPipelineDesc, RayTracingPipelineDesc};
+use std::marker::PhantomData;
 
-use kajiya_backend::{
-    vk_sync::{self, AccessType},
-    vulkan::{ray_tracing::RayTracingPipelineDesc, shader::*},
-    BackendError,
-};
-use std::{marker::PhantomData, path::Path};
-
+/// Builds one pass. Dropping it records the pass into the graph.
 pub struct PassBuilder<'rg> {
     pub(crate) rg: &'rg mut RenderGraph,
-    #[allow(dead_code)]
-    pub(crate) pass_idx: usize,
     pub(crate) pass: Option<RecordedPass>,
 }
 
-impl<'s> Drop for PassBuilder<'s> {
+impl Drop for PassBuilder<'_> {
     fn drop(&mut self) {
-        self.rg.record_pass(self.pass.take().unwrap())
+        if let Some(pass) = self.pass.take() {
+            self.rg.record_pass(pass);
+        }
     }
 }
 
-impl<'rg> PassBuilder<'rg> {
-    pub fn create<Desc: ResourceDesc>(
-        &mut self,
-        desc: Desc,
-    ) -> Handle<<Desc as ResourceDesc>::Resource>
+fn is_valid_write(access: AccessType) -> bool {
+    use AccessType::*;
+    matches!(
+        access,
+        VertexShaderWrite
+            | FragmentShaderWrite
+            | ComputeShaderWrite
+            | RayTracingShaderWrite
+            | AnyShaderWrite
+            | TransferWrite
+            | HostWrite
+            | ColorAttachmentReadWrite
+            | AccelerationStructureBuildWrite
+            | General
+    )
+}
+
+fn is_valid_raster(access: AccessType) -> bool {
+    use AccessType::*;
+    matches!(
+        access,
+        ColorAttachmentWrite
+            | DepthStencilAttachmentWrite
+            | DepthAttachmentWriteStencilReadOnly
+            | StencilAttachmentWriteDepthReadOnly
+    )
+}
+
+fn is_valid_read(access: AccessType) -> bool {
+    access != AccessType::Nothing && !access.is_write()
+}
+
+impl PassBuilder<'_> {
+    fn pass(&mut self) -> &mut RecordedPass {
+        self.pass.as_mut().expect("the pass was already recorded")
+    }
+
+    /// A transient resource (same as [`RenderGraph::create`]).
+    pub fn create<Desc>(&mut self, desc: Desc) -> Handle<<Desc as ResourceDesc>::Resource>
     where
-        Desc: TypeEquals<Other = <<Desc as ResourceDesc>::Resource as Resource>::Desc>,
+        Desc:
+            ResourceDesc + TypeEquals<Other = <<Desc as ResourceDesc>::Resource as Resource>::Desc>,
     {
         self.rg.create(desc)
     }
 
+    /// Declares a write with an explicit sync type; prefer [`Self::write`],
+    /// [`Self::write_no_sync`] and [`Self::raster`].
     pub fn write_impl<Res: Resource, ViewType: GpuViewType>(
         &mut self,
         handle: &mut Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
         sync_type: PassResourceAccessSyncType,
     ) -> Ref<Res, ViewType> {
-        let pass = self.pass.as_mut().unwrap();
-
-        // CHECK DISABLED: multiple writes or mixing of reads and writes is valid with non-overlapping views
-        /*
-        // Don't know of a good way to use the borrow checker to verify that writes and reads
-        // don't overlap, and that multiple writes don't happen to the same resource.
-        // The borrow checker will at least check that resources don't alias each other,
-        // but for the access in render passes, we resort to a runtime check.
-        if pass.write.iter().any(|item| item.handle == handle.raw) {
-            panic!("Trying to write twice to the same resource within one render pass");
-        } else if pass.read.iter().any(|item| item.handle == handle.raw) {
-            panic!("Trying to read and write to the same resource within one render pass");
-        }*/
-
+        let pass = self.pass();
+        // Several writes, or reads and writes, of one resource are allowed:
+        // passes may use non-overlapping views of it.
         pass.write.push(PassResourceRef {
             handle: handle.raw,
             access: PassResourceAccessType::new(access_type, sync_type),
         });
+        pass.resource_ids.push(handle.raw.id);
 
         Ref {
             desc: handle.desc.clone(),
@@ -72,55 +97,35 @@ impl<'rg> PassBuilder<'rg> {
         }
     }
 
+    /// Declares a write by shaders or transfers, synchronized with any
+    /// earlier access.
+    ///
+    /// # Panics
+    /// When `access_type` is not a write.
     pub fn write<Res: Resource>(
         &mut self,
         handle: &mut Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
     ) -> Ref<Res, GpuUav> {
-        match access_type {
-            AccessType::CommandBufferWriteNVX
-            | AccessType::VertexShaderWrite
-            | AccessType::TessellationControlShaderWrite
-            | AccessType::TessellationEvaluationShaderWrite
-            | AccessType::GeometryShaderWrite
-            | AccessType::FragmentShaderWrite
-            | AccessType::ComputeShaderWrite
-            | AccessType::AnyShaderWrite
-            | AccessType::TransferWrite
-            | AccessType::HostWrite
-            | AccessType::ColorAttachmentReadWrite
-            | AccessType::General => {}
-            _ => {
-                panic!("Invalid access type: {:?}", access_type);
-            }
-        }
-
+        assert!(
+            is_valid_write(access_type),
+            "invalid write access type: {access_type:?}"
+        );
         self.write_impl(handle, access_type, PassResourceAccessSyncType::AlwaysSync)
     }
 
+    /// Like [`Self::write`], but no barrier separates it from an earlier
+    /// write of the same access type: passes may overlap (they must write
+    /// disjoint parts of the resource).
     pub fn write_no_sync<Res: Resource>(
         &mut self,
         handle: &mut Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
     ) -> Ref<Res, GpuUav> {
-        match access_type {
-            AccessType::CommandBufferWriteNVX
-            | AccessType::VertexShaderWrite
-            | AccessType::TessellationControlShaderWrite
-            | AccessType::TessellationEvaluationShaderWrite
-            | AccessType::GeometryShaderWrite
-            | AccessType::FragmentShaderWrite
-            | AccessType::ComputeShaderWrite
-            | AccessType::AnyShaderWrite
-            | AccessType::TransferWrite
-            | AccessType::HostWrite
-            | AccessType::ColorAttachmentReadWrite
-            | AccessType::General => {}
-            _ => {
-                panic!("Invalid access type: {:?}", access_type);
-            }
-        }
-
+        assert!(
+            is_valid_write(access_type),
+            "invalid write access type: {access_type:?}"
+        );
         self.write_impl(
             handle,
             access_type,
@@ -128,211 +133,115 @@ impl<'rg> PassBuilder<'rg> {
         )
     }
 
+    /// Declares a raster attachment write.
     pub fn raster<Res: Resource>(
         &mut self,
         handle: &mut Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
     ) -> Ref<Res, GpuRt> {
-        match access_type {
-            AccessType::ColorAttachmentWrite
-            | AccessType::DepthStencilAttachmentWrite
-            | AccessType::DepthAttachmentWriteStencilReadOnly
-            | AccessType::StencilAttachmentWriteDepthReadOnly => {}
-            _ => {
-                panic!("Invalid access type: {:?}", access_type);
-            }
-        }
-
+        assert!(
+            is_valid_raster(access_type),
+            "invalid raster access type: {access_type:?}"
+        );
         self.write_impl(handle, access_type, PassResourceAccessSyncType::AlwaysSync)
     }
 
+    fn read_impl<Res: Resource, ViewType: GpuViewType>(
+        &mut self,
+        handle: &Handle<Res>,
+        access_type: AccessType,
+    ) -> Ref<Res, ViewType> {
+        let pass = self.pass();
+        pass.read.push(PassResourceRef {
+            handle: handle.raw,
+            access: PassResourceAccessType::new(
+                access_type,
+                PassResourceAccessSyncType::SkipSyncIfSameAccessType,
+            ),
+        });
+        pass.resource_ids.push(handle.raw.id);
+
+        Ref {
+            desc: handle.desc.clone(),
+            handle: handle.raw,
+            marker: PhantomData,
+        }
+    }
+
+    /// Declares a read.
+    ///
+    /// # Panics
+    /// When `access_type` is not a read.
     pub fn read<Res: Resource>(
         &mut self,
         handle: &Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
     ) -> Ref<Res, GpuSrv> {
-        match access_type {
-            AccessType::CommandBufferReadNVX
-            | AccessType::IndirectBuffer
-            | AccessType::IndexBuffer
-            | AccessType::VertexBuffer
-            | AccessType::VertexShaderReadUniformBuffer
-            | AccessType::VertexShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::VertexShaderReadOther
-            | AccessType::TessellationControlShaderReadUniformBuffer
-            | AccessType::TessellationControlShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::TessellationControlShaderReadOther
-            | AccessType::TessellationEvaluationShaderReadUniformBuffer
-            | AccessType::TessellationEvaluationShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::TessellationEvaluationShaderReadOther
-            | AccessType::GeometryShaderReadUniformBuffer
-            | AccessType::GeometryShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::GeometryShaderReadOther
-            | AccessType::FragmentShaderReadUniformBuffer
-            | AccessType::FragmentShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::FragmentShaderReadColorInputAttachment
-            | AccessType::FragmentShaderReadDepthStencilInputAttachment
-            | AccessType::FragmentShaderReadOther
-            | AccessType::ColorAttachmentRead
-            | AccessType::DepthStencilAttachmentRead
-            | AccessType::ComputeShaderReadUniformBuffer
-            | AccessType::ComputeShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::ComputeShaderReadOther
-            | AccessType::AnyShaderReadUniformBuffer
-            | AccessType::AnyShaderReadUniformBufferOrVertexBuffer
-            | AccessType::AnyShaderReadSampledImageOrUniformTexelBuffer
-            | AccessType::AnyShaderReadOther
-            | AccessType::TransferRead
-            | AccessType::HostRead
-            | AccessType::Present => {}
-            _ => {
-                panic!("Invalid access type: {:?}", access_type);
-            }
-        }
-
-        let pass = self.pass.as_mut().unwrap();
-
-        // CHECK DISABLED: multiple writes or mixing of reads and writes is valid with non-overlapping views
-        /*// Runtime "borrow" check; see info in `write` above.
-        if pass.write.iter().any(|item| item.handle == handle.raw) {
-            panic!("Trying to read and write to the same resource within one render pass");
-        }*/
-
-        pass.read.push(PassResourceRef {
-            handle: handle.raw,
-            access: PassResourceAccessType::new(
-                access_type,
-                PassResourceAccessSyncType::SkipSyncIfSameAccessType,
-            ),
-        });
-
-        Ref {
-            desc: handle.desc.clone(),
-            handle: handle.raw,
-            marker: PhantomData,
-        }
+        assert!(
+            is_valid_read(access_type),
+            "invalid read access type: {access_type:?}"
+        );
+        self.read_impl(handle, access_type)
     }
 
+    /// Declares a read-only raster attachment (depth test without writes).
     pub fn raster_read<Res: Resource>(
         &mut self,
         handle: &Handle<Res>,
-        access_type: vk_sync::AccessType,
+        access_type: AccessType,
     ) -> Ref<Res, GpuRt> {
-        match access_type {
-            AccessType::ColorAttachmentRead | AccessType::DepthStencilAttachmentRead => {}
-            _ => {
-                panic!("Invalid access type: {:?}", access_type);
-            }
-        }
-
-        let pass = self.pass.as_mut().unwrap();
-
-        pass.read.push(PassResourceRef {
-            handle: handle.raw,
-            access: PassResourceAccessType::new(
+        assert!(
+            matches!(
                 access_type,
-                PassResourceAccessSyncType::SkipSyncIfSameAccessType,
+                AccessType::ColorAttachmentRead | AccessType::DepthStencilAttachmentRead
             ),
-        });
-
-        Ref {
-            desc: handle.desc.clone(),
-            handle: handle.raw,
-            marker: PhantomData,
-        }
+            "invalid raster read access type: {access_type:?}"
+        );
+        self.read_impl(handle, access_type)
     }
 
-    pub fn register_compute_pipeline(&mut self, path: impl AsRef<Path>) -> RgComputePipelineHandle {
-        let desc = ComputePipelineDesc::builder()
-            .compute_hlsl(path.as_ref().to_owned())
-            .build()
-            .unwrap();
-        self.register_compute_pipeline_with_desc(desc)
+    /// Registers a compute pipeline for the shader entry `entry` (e.g.
+    /// `"post::blur::blur_cs"`).
+    pub fn register_compute_pipeline(&mut self, entry: &str) -> RgComputePipelineHandle {
+        self.register_compute_pipeline_with_desc(ComputePipelineDesc::new(entry))
     }
 
     pub fn register_compute_pipeline_with_desc(
         &mut self,
-        mut desc: ComputePipelineDesc,
+        desc: ComputePipelineDesc,
     ) -> RgComputePipelineHandle {
         let id = self.rg.compute_pipelines.len();
-
-        for (set_idx, layout) in &self.rg.predefined_descriptor_set_layouts {
-            desc.descriptor_set_opts[*set_idx as usize] = Some((
-                *set_idx,
-                DescriptorSetLayoutOpts::builder()
-                    .replace(layout.bindings.clone())
-                    .build()
-                    .unwrap(),
-            ));
-        }
-
-        self.rg.compute_pipelines.push(RgComputePipeline { desc });
-
+        self.rg.compute_pipelines.push(desc);
         RgComputePipelineHandle { id }
     }
 
-    pub fn register_raster_pipeline(
-        &mut self,
-        shaders: &[PipelineShaderDesc],
-        desc: RasterPipelineDescBuilder,
-    ) -> RgRasterPipelineHandle {
+    /// Registers a raster pipeline; its attachment formats must match the
+    /// attachments given to [`RenderPassApi::begin_rendering`].
+    pub fn register_raster_pipeline(&mut self, desc: RasterPipelineDesc) -> RgRasterPipelineHandle {
         let id = self.rg.raster_pipelines.len();
-        let mut desc = desc.build().unwrap();
-
-        for (set_idx, layout) in &self.rg.predefined_descriptor_set_layouts {
-            desc.descriptor_set_opts[*set_idx as usize] = Some((
-                *set_idx,
-                DescriptorSetLayoutOpts::builder()
-                    .replace(layout.bindings.clone())
-                    .build()
-                    .unwrap(),
-            ));
-        }
-
-        self.rg.raster_pipelines.push(RgRasterPipeline {
-            shaders: shaders.to_vec(),
-            desc,
-        });
-
+        self.rg.raster_pipelines.push(desc);
         RgRasterPipelineHandle { id }
     }
 
     pub fn register_ray_tracing_pipeline(
         &mut self,
-        shaders: &[PipelineShaderDesc],
-        mut desc: RayTracingPipelineDesc,
+        desc: RayTracingPipelineDesc,
     ) -> RgRtPipelineHandle {
         let id = self.rg.rt_pipelines.len();
-
-        for (set_idx, layout) in &self.rg.predefined_descriptor_set_layouts {
-            desc.descriptor_set_opts[*set_idx as usize] = Some((
-                *set_idx,
-                DescriptorSetLayoutOpts::builder()
-                    .replace(layout.bindings.clone())
-                    .build()
-                    .unwrap(),
-            ));
-        }
-
-        self.rg.rt_pipelines.push(RgRtPipeline {
-            shaders: shaders.to_vec(),
-            desc,
-        });
-
+        self.rg.rt_pipelines.push(desc);
         RgRtPipelineHandle { id }
     }
 
+    /// Sets the closure that records the pass's commands and records the
+    /// pass. All barriers for the declared accesses are already in place
+    /// when it runs. An error is reported by [`Renderer::draw_frame`](super::Renderer::draw_frame)
+    /// after the frame; the closure must leave the command buffer in a valid
+    /// state (e.g. not inside `begin_rendering`) when it fails.
     pub fn render(
         mut self,
-        render: impl (FnOnce(&mut RenderPassApi) -> Result<(), BackendError>) + 'static,
+        render: impl FnOnce(&mut RenderPassApi<'_, '_, '_>) -> Result<(), RenderGraphError> + 'static,
     ) {
-        let prev = self
-            .pass
-            .as_mut()
-            .unwrap()
-            .render_fn
-            .replace(Box::new(render));
-
-        assert!(prev.is_none());
+        let prev = self.pass().render_fn.replace(Box::new(render));
+        assert!(prev.is_none(), "a pass has one render closure");
     }
 }

@@ -1,32 +1,24 @@
-#![allow(clippy::single_match)]
-
-use anyhow::Context;
-
-use dolly::prelude::*;
-use kajiya::{
-    rg::GraphDebugHook,
-    world_renderer::{AddMeshOptions, MeshHandle, WorldRenderer},
-};
-use kajiya_simple::*;
-
-use crate::{
-    opt::Opt,
-    persisted::{MeshSource, SceneElement, SceneElementTransform, ShouldResetPathTracer as _},
-    scene::SceneDesc,
-    sequence::{CameraPlaybackSequence, MemOption, SequenceValue},
-    PersistedState,
-};
-
+use crate::camera::CameraRig;
 use crate::keymap::KeymapConfig;
-use log::{info, warn};
-use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
-    fs::File,
-    hash::{Hash, Hasher},
-    path::PathBuf,
+use crate::opt::Opt;
+use crate::persisted::{
+    MeshSource, PersistedState, SceneElement, SceneElementTransform, ShouldResetPathTracer as _,
 };
+use crate::scene::SceneDesc;
+use crate::sequence::{CameraPlaybackSequence, MemOption, SequenceValue};
+use anyhow::Context;
+use kajiya::{AddMeshOptions, MeshId, WorldRenderer};
+use kajiya_simple::*;
+use log::{info, warn};
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
 pub const MAX_FPS_LIMIT: u32 = 256;
+
+/// Scene files refer to bundled meshes as `/meshes/...`.
+const MESHES_PREFIX: &str = "/meshes/";
+const MESHES_DIR: &str = "assets/meshes";
 
 pub struct RuntimeState {
     pub camera: CameraRig,
@@ -40,7 +32,6 @@ pub struct RuntimeState {
     pub left_click_edit_mode: LeftClickEditMode,
 
     pub max_fps: u32,
-    pub locked_rg_debug_hook: Option<GraphDebugHook>,
     pub grab_cursor_pos: winit::dpi::PhysicalPosition<f64>,
 
     pub reset_path_tracer: bool,
@@ -49,7 +40,7 @@ pub struct RuntimeState {
     sequence_playback_state: SequencePlaybackState,
     pub sequence_playback_speed: f32,
 
-    known_meshes: HashMap<PathBuf, MeshHandle>,
+    known_meshes: HashMap<PathBuf, MeshId>,
 }
 
 enum SequencePlaybackState {
@@ -66,22 +57,10 @@ impl RuntimeState {
         world_renderer: &mut WorldRenderer,
         opt: &Opt,
     ) -> Self {
-        let camera: CameraRig = CameraRig::builder()
-            .with(Position::new(persisted.camera.position))
-            .with(YawPitch::new().rotation_quat(persisted.camera.rotation))
-            .with(Smooth::default())
-            .build();
-
-        // Mitsuba match
-        /*let mut camera = camera::FirstPersonCamera::new(Vec3::new(-2.0, 4.0, 8.0));
-        camera.fov = 35.0 * 9.0 / 16.0;
-        camera.look_at(Vec3::new(0.0, 0.75, 0.0));*/
-
-        let mouse: MouseState = Default::default();
-        let keyboard: KeyboardState = Default::default();
+        let camera = CameraRig::new(persisted.camera.position, persisted.camera.rotation);
 
         let keymap_config = KeymapConfig::load(&opt.keymap).unwrap_or_else(|err| {
-            warn!("Failed to load keymap: {}", err);
+            warn!("Failed to load keymap: {err:#}");
             info!("Using default keymap");
             KeymapConfig::default()
         });
@@ -90,8 +69,8 @@ impl RuntimeState {
 
         let mut res = Self {
             camera,
-            mouse,
-            keyboard,
+            mouse: Default::default(),
+            keyboard: Default::default(),
             keymap_config: keymap_config.clone(),
             movement_map: keymap_config.movement.into(),
 
@@ -100,7 +79,6 @@ impl RuntimeState {
             left_click_edit_mode: LeftClickEditMode::MoveSun,
 
             max_fps: MAX_FPS_LIMIT,
-            locked_rg_debug_hook: None,
             grab_cursor_pos: Default::default(),
 
             reset_path_tracer: false,
@@ -114,10 +92,14 @@ impl RuntimeState {
 
         // Load meshes that the persisted scene was referring to
         persisted.scene.elements.retain_mut(|elem| {
-            match res.load_mesh(world_renderer, &elem.source) {
-                Ok(mesh) => {
-                    elem.instance =
-                        world_renderer.add_instance(mesh, elem.transform.affine_transform());
+            let instance = res
+                .load_mesh(world_renderer, &elem.source)
+                .and_then(|mesh| {
+                    Ok(world_renderer.add_instance(mesh, elem.transform.affine_transform())?)
+                });
+            match instance {
+                Ok(instance) => {
+                    elem.instance = Some(instance);
                     true
                 }
                 Err(err) => {
@@ -128,10 +110,11 @@ impl RuntimeState {
         });
 
         // Load the IBL too
-        if let Some(ibl) = persisted.scene.ibl.as_ref() {
-            if world_renderer.ibl.load_image(ibl).is_err() {
-                persisted.scene.ibl = None;
-            }
+        if let Some(ibl) = persisted.scene.ibl.clone()
+            && let Err(err) = load_ibl(world_renderer, &ibl)
+        {
+            log::error!("{err:#}");
+            persisted.scene.ibl = None;
         }
 
         res
@@ -143,7 +126,9 @@ impl RuntimeState {
         world_renderer: &mut WorldRenderer,
     ) {
         for elem in persisted.scene.elements.drain(..) {
-            world_renderer.remove_instance(elem.instance);
+            if let Some(instance) = elem.instance {
+                let _ = world_renderer.remove_instance(instance);
+            }
         }
     }
 
@@ -156,20 +141,18 @@ impl RuntimeState {
         let scene_path = scene_path.into();
         let scene_desc: SceneDesc = ron::de::from_reader(
             File::open(&scene_path)
-                .with_context(|| format!("Opening scene file {:?}", scene_path))?,
-        )?;
+                .with_context(|| format!("Opening scene file {scene_path:?}"))?,
+        )
+        .with_context(|| format!("Parsing scene file {scene_path:?}"))?;
 
         self.clear_scene(persisted, world_renderer);
 
         for instance in scene_desc.instances {
-            let mesh_path = canonical_path_from_vfs(&instance.mesh)
-                .with_context(|| format!("Mesh path: {:?}", instance.mesh))
-                .expect("valid mesh path");
-
+            let mesh_path = resolve_mesh_path(&scene_path, &instance.mesh);
+            let source = MeshSource::File(mesh_path);
             let mesh = self
-                .load_mesh(world_renderer, &MeshSource::File(mesh_path.clone()))
-                .with_context(|| format!("Mesh path: {:?}", instance.mesh))
-                .expect("valid mesh");
+                .load_mesh(world_renderer, &source)
+                .with_context(|| format!("Mesh path: {:?}", instance.mesh))?;
 
             let transform = SceneElementTransform {
                 position: instance.position.into(),
@@ -177,11 +160,11 @@ impl RuntimeState {
                 scale: instance.scale.into(),
             };
 
-            let render_instance = world_renderer.add_instance(mesh, transform.affine_transform());
-
+            let render_instance =
+                world_renderer.add_instance(mesh, transform.affine_transform())?;
             persisted.scene.elements.push(SceneElement {
-                source: MeshSource::File(mesh_path),
-                instance: render_instance,
+                source,
+                instance: Some(render_instance),
                 transform,
             });
         }
@@ -190,35 +173,38 @@ impl RuntimeState {
     }
 
     fn update_camera(&mut self, persisted: &mut PersistedState, ctx: &FrameContext) {
-        let smooth = self.camera.driver_mut::<Smooth>();
-        if ctx.world_renderer.render_mode == RenderMode::Reference {
-            smooth.position_smoothness = 0.0;
-            smooth.rotation_smoothness = 0.0;
+        let reference = ctx.world_renderer.settings().render_mode == RenderMode::Reference;
+        let smoothness = if reference {
+            0.0
         } else {
-            smooth.position_smoothness = persisted.movement.camera_smoothness;
-            smooth.rotation_smoothness = persisted.movement.camera_smoothness;
-        }
+            persisted.movement.camera_smoothness
+        };
+        self.camera.position_smoothness = smoothness;
+        self.camera.rotation_smoothness = smoothness;
 
         // When starting camera rotation, hide the mouse cursor, and capture it to the window.
-        if (self.mouse.buttons_pressed & (1 << 2)) != 0 {
-            let _ = ctx.window.set_cursor_grab(true);
+        if (self.mouse.buttons_pressed & mouse_button::RIGHT) != 0 {
+            if ctx.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                let _ = ctx.window.set_cursor_grab(CursorGrabMode::Confined);
+            }
             self.grab_cursor_pos = self.mouse.physical_position;
             ctx.window.set_cursor_visible(false);
         }
 
         // When ending camera rotation, release the cursor.
-        if (self.mouse.buttons_released & (1 << 2)) != 0 {
-            let _ = ctx.window.set_cursor_grab(false);
+        if (self.mouse.buttons_released & mouse_button::RIGHT) != 0 {
+            let _ = ctx.window.set_cursor_grab(CursorGrabMode::None);
             ctx.window.set_cursor_visible(true);
         }
 
         let input = self.movement_map.map(&self.keyboard, ctx.dt_filtered);
-        let move_vec = self.camera.final_transform.rotation
-            * Vec3::new(input["move_right"], input["move_up"], -input["move_fwd"])
+        let axis = |name: &str| input.get(name).copied().unwrap_or_default();
+        let move_vec = self.camera.final_rotation
+            * Vec3::new(axis("move_right"), axis("move_up"), -axis("move_fwd"))
                 .clamp_length_max(1.0)
-            * 4.0f32.powf(input["boost"]);
+            * 4.0f32.powf(axis("boost"));
 
-        if (self.mouse.buttons_held & (1 << 2)) != 0 {
+        if (self.mouse.buttons_held & mouse_button::RIGHT) != 0 {
             // While we're rotating, the cursor should not move, so that upon revealing it,
             // it will be where we started the rotation motion at.
             let _ = ctx
@@ -229,33 +215,27 @@ impl RuntimeState {
                 ));
 
             let sensitivity = 0.1;
-            self.camera.driver_mut::<YawPitch>().rotate_yaw_pitch(
+            self.camera.rotate_yaw_pitch(
                 -sensitivity * self.mouse.delta.x,
                 -sensitivity * self.mouse.delta.y,
             );
         }
 
         self.camera
-            .driver_mut::<Position>()
             .translate(move_vec * ctx.dt_filtered * persisted.movement.camera_speed);
 
         if let SequencePlaybackState::Playing { t, sequence } = &mut self.sequence_playback_state {
-            let smooth = self.camera.driver_mut::<Smooth>();
-            if *t <= 0.0 {
-                smooth.position_smoothness = 0.0;
-                smooth.rotation_smoothness = 0.0;
+            let smoothness = if *t <= 0.0 {
+                0.0
             } else {
-                smooth.position_smoothness = persisted.movement.camera_smoothness;
-                smooth.rotation_smoothness = persisted.movement.camera_smoothness;
-            }
+                persisted.movement.camera_smoothness
+            };
+            self.camera.position_smoothness = smoothness;
+            self.camera.rotation_smoothness = smoothness;
 
             if let Some(value) = sequence.sample(t.max(0.0)) {
-                self.camera.driver_mut::<Position>().position = value.camera_position;
-                self.camera
-                    .driver_mut::<YawPitch>()
-                    .set_rotation_quat(dolly::util::look_at::<dolly::handedness::RightHanded>(
-                        value.camera_direction,
-                    ));
+                self.camera.position = value.camera_position;
+                self.camera.look_along(value.camera_direction);
                 persisted
                     .light
                     .sun
@@ -270,8 +250,8 @@ impl RuntimeState {
 
         self.camera.update(ctx.dt_filtered);
 
-        persisted.camera.position = self.camera.final_transform.position;
-        persisted.camera.rotation = self.camera.final_transform.rotation;
+        persisted.camera.position = self.camera.final_position;
+        persisted.camera.rotation = self.camera.final_rotation;
 
         if self
             .keyboard
@@ -286,7 +266,7 @@ impl RuntimeState {
     }
 
     fn update_sun(&mut self, persisted: &mut PersistedState, ctx: &mut FrameContext) {
-        if self.mouse.buttons_held & 1 != 0 {
+        if self.mouse.buttons_held & mouse_button::LEFT != 0 {
             let delta_x =
                 (self.mouse.delta.x / ctx.render_extent[0] as f32) * std::f32::consts::TAU;
             let delta_y = (self.mouse.delta.y / ctx.render_extent[1] as f32) * std::f32::consts::PI;
@@ -306,31 +286,25 @@ impl RuntimeState {
                         .sun
                         .controller
                         .view_space_rotate(&ref_frame, delta_x, delta_y);
-                } /*LeftClickEditMode::MoveLocalLights => {
-                      persisted.light.lights.theta += theta_delta;
-                      persisted.light.lights.phi += phi_delta;
-                  }*/
+                }
             }
         }
-
-        //state.sun.phi += dt;
-        //state.sun.phi %= std::f32::consts::TAU;
 
         let sun_direction = persisted.light.sun.controller.towards_sun();
         if (sun_direction.dot(self.sun_direction_interp) - 1.0).abs() > 1e-5 {
             self.reset_path_tracer = true;
         }
 
-        let sun_interp_t = if ctx.world_renderer.render_mode == RenderMode::Reference {
+        let sun_interp_t = if ctx.world_renderer.settings().render_mode == RenderMode::Reference {
             1.0
         } else {
-            (-1.0 * persisted.movement.sun_rotation_smoothness).exp2()
+            (-persisted.movement.sun_rotation_smoothness).exp2()
         };
 
         self.sun_direction_interp =
             Vec3::lerp(self.sun_direction_interp, sun_direction, sun_interp_t).normalize();
 
-        ctx.world_renderer.sun_size_multiplier = persisted.light.sun.size_multiplier;
+        ctx.world_renderer.settings_mut().sun.size_multiplier = persisted.light.sun.size_multiplier;
     }
 
     fn update_lights(&mut self, persisted: &mut PersistedState, ctx: &mut FrameContext) {
@@ -339,15 +313,10 @@ impl RuntimeState {
                 .rendering
                 .switch_to_reference_path_tracing,
         ) {
-            match ctx.world_renderer.render_mode {
-                RenderMode::Standard => {
-                    //camera.convergence_sensitivity = 1.0;
-                    ctx.world_renderer.render_mode = RenderMode::Reference;
-                }
-                RenderMode::Reference => {
-                    //camera.convergence_sensitivity = 0.0;
-                    ctx.world_renderer.render_mode = RenderMode::Standard;
-                }
+            let settings = ctx.world_renderer.settings_mut();
+            settings.render_mode = match settings.render_mode {
+                RenderMode::Standard => RenderMode::Reference,
+                RenderMode::Reference => RenderMode::Standard,
             };
         }
 
@@ -357,46 +326,6 @@ impl RuntimeState {
         {
             persisted.light.enable_emissive = !persisted.light.enable_emissive;
         }
-
-        /*if self.keyboard.is_down(VirtualKeyCode::Z) {
-            persisted.light.local_lights.distance /= 0.99;
-        }
-        if self.keyboard.is_down(VirtualKeyCode::X) {
-            persisted.light.local_lights.distance *= 0.99;
-        }*/
-
-        /*#[allow(clippy::comparison_chain)]
-        if light_instances.len() > state.lights.count as usize {
-            for extra_light in light_instances.drain(state.lights.count as usize..) {
-                ctx.world_renderer.remove_instance(extra_light);
-            }
-        } else if light_instances.len() < state.lights.count as usize {
-            light_instances.extend(
-                (0..(state.lights.count as usize - light_instances.len())).map(|_| {
-                    ctx.world_renderer
-                        .add_instance(light_mesh, Vec3::ZERO, Quat::IDENTITY)
-                }),
-            );
-        }
-
-        for (i, inst) in light_instances.iter().enumerate() {
-            let ring_rot = Quat::from_rotation_y(
-                (i as f32) / light_instances.len() as f32 * std::f32::consts::TAU,
-            );
-
-            let rot =
-                Quat::from_euler(EulerRot::YXZ, -state.lights.theta, -state.lights.phi, 0.0)
-                    * ring_rot;
-            ctx.world_renderer.set_instance_transform(
-                *inst,
-                rot * (Vec3::Z * state.lights.distance) + Vec3::new(0.1, 1.2, 0.0),
-                rot,
-            );
-
-            ctx.world_renderer
-                .get_instance_dynamic_parameters_mut(*inst)
-                .emissive_multiplier = state.lights.multiplier;
-        }*/
     }
 
     fn update_objects(&mut self, persisted: &mut PersistedState, ctx: &mut FrameContext) {
@@ -407,11 +336,16 @@ impl RuntimeState {
         };
 
         for elem in persisted.scene.elements.iter() {
-            ctx.world_renderer
-                .get_instance_dynamic_parameters_mut(elem.instance)
-                .emissive_multiplier = persisted.light.emissive_multiplier * emissive_toggle_mult;
-            ctx.world_renderer
-                .set_instance_transform(elem.instance, elem.transform.affine_transform());
+            let Some(instance) = elem.instance else {
+                continue;
+            };
+            if let Ok(params) = ctx.world_renderer.instance_dynamic_parameters_mut(instance) {
+                params.emissive_multiplier =
+                    persisted.light.emissive_multiplier * emissive_toggle_mult;
+            }
+            let _ = ctx
+                .world_renderer
+                .set_instance_transform(instance, elem.transform.affine_transform());
         }
     }
 
@@ -429,22 +363,22 @@ impl RuntimeState {
 
         self.keyboard.update(ctx.events);
         self.mouse.update(ctx.events);
+
         self.handle_file_drop_events(persisted, ctx.world_renderer, ctx.events);
 
         let orig_persisted_state = persisted.clone();
-        let orig_render_overrides = ctx.world_renderer.render_overrides;
+        let orig_overrides = ctx.world_renderer.settings().overrides;
 
         self.do_gui(persisted, &mut ctx);
         self.update_lights(persisted, &mut ctx);
         self.update_objects(persisted, &mut ctx);
         self.update_sun(persisted, &mut ctx);
-
         self.update_camera(persisted, &ctx);
 
         if self
             .keyboard
             .was_just_pressed(self.keymap_config.sequencer.add_keyframe)
-            || (self.mouse.buttons_pressed & (1 << 1)) != 0
+            || (self.mouse.buttons_pressed & mouse_button::MIDDLE) != 0
         {
             self.add_sequence_keyframe(persisted);
         }
@@ -463,18 +397,20 @@ impl RuntimeState {
             };
         }
 
-        ctx.world_renderer.ev_shift = persisted.exposure.ev_shift;
-        ctx.world_renderer.contrast = persisted.exposure.contrast;
-        ctx.world_renderer.dynamic_exposure.enabled = persisted.exposure.use_dynamic_adaptation;
-        ctx.world_renderer.dynamic_exposure.speed_log2 =
-            persisted.exposure.dynamic_adaptation_speed;
-        ctx.world_renderer.dynamic_exposure.histogram_clipping.low =
-            persisted.exposure.dynamic_adaptation_low_clip;
-        ctx.world_renderer.dynamic_exposure.histogram_clipping.high =
-            persisted.exposure.dynamic_adaptation_high_clip;
+        {
+            let exposure = &mut ctx.world_renderer.settings_mut().exposure;
+            exposure.ev_shift = persisted.exposure.ev_shift;
+            exposure.contrast = persisted.exposure.contrast;
+            exposure.dynamic_exposure.enabled = persisted.exposure.use_dynamic_adaptation;
+            exposure.dynamic_exposure.speed_log2 = persisted.exposure.dynamic_adaptation_speed;
+            exposure.dynamic_exposure.histogram_clipping.low =
+                persisted.exposure.dynamic_adaptation_low_clip;
+            exposure.dynamic_exposure.histogram_clipping.high =
+                persisted.exposure.dynamic_adaptation_high_clip;
+        }
 
         if persisted.should_reset_path_tracer(&orig_persisted_state)
-            || ctx.world_renderer.render_overrides != orig_render_overrides
+            || ctx.world_renderer.settings().overrides != orig_overrides
         {
             self.reset_path_tracer = true;
         }
@@ -484,9 +420,9 @@ impl RuntimeState {
             || self
                 .keyboard
                 .was_just_pressed(self.keymap_config.rendering.reset_path_tracer))
-            && ctx.world_renderer.render_mode == RenderMode::Reference
+            && ctx.world_renderer.settings().render_mode == RenderMode::Reference
         {
-            ctx.world_renderer.reset_reference_accumulation = true;
+            ctx.world_renderer.reset_reference_accumulation();
             self.reset_path_tracer = false;
         }
 
@@ -497,10 +433,7 @@ impl RuntimeState {
         };
 
         WorldFrameDesc {
-            camera_matrices: self
-                .camera
-                .final_transform
-                .into_position_rotation()
+            camera_matrices: (self.camera.final_position, self.camera.final_rotation)
                 .through(&lens),
             render_extent: ctx.render_extent,
             sun_direction: self.sun_direction_interp,
@@ -549,26 +482,21 @@ impl RuntimeState {
     }
 
     pub fn jump_to_sequence_key(&mut self, persisted: &mut PersistedState, idx: usize) {
-        let exact_item = if let Some(item) = persisted.sequence.get_item(idx) {
-            item.clone()
-        } else {
+        let Some(exact_item) = persisted.sequence.get_item(idx).cloned() else {
             return;
         };
 
         if let Some(value) = persisted.sequence.to_playback().sample(exact_item.t) {
-            self.camera.driver_mut::<Position>().position = exact_item
+            self.camera.position = exact_item
                 .value
                 .camera_position
                 .unwrap_or(value.camera_position);
-            self.camera
-                .driver_mut::<YawPitch>()
-                .set_rotation_quat(dolly::util::look_at::<dolly::handedness::RightHanded>(
-                    exact_item
-                        .value
-                        .camera_direction
-                        .unwrap_or(value.camera_direction),
-                ));
-
+            self.camera.look_along(
+                exact_item
+                    .value
+                    .camera_direction
+                    .unwrap_or(value.camera_direction),
+            );
             self.camera.update(1e10);
 
             persisted
@@ -583,20 +511,22 @@ impl RuntimeState {
     }
 
     pub fn replace_camera_sequence_key(&mut self, persisted: &mut PersistedState, idx: usize) {
+        let position = persisted.camera.position;
+        let direction = persisted.camera.rotation * -Vec3::Z;
+        let towards_sun = persisted.light.sun.controller.towards_sun();
         persisted.sequence.each_key(|i, item| {
             if idx != i {
                 return;
             }
 
-            item.value.camera_position = MemOption::new(persisted.camera.position);
-            item.value.camera_direction = MemOption::new(persisted.camera.rotation * -Vec3::Z);
-            item.value.towards_sun = MemOption::new(persisted.light.sun.controller.towards_sun());
+            item.value.camera_position = MemOption::new(position);
+            item.value.camera_direction = MemOption::new(direction);
+            item.value.towards_sun = MemOption::new(towards_sun);
         })
     }
 
     pub fn delete_camera_sequence_key(&mut self, persisted: &mut PersistedState, idx: usize) {
         persisted.sequence.delete_key(idx);
-
         self.active_camera_key = None;
     }
 
@@ -604,45 +534,18 @@ impl RuntimeState {
         &mut self,
         world_renderer: &mut WorldRenderer,
         source: &MeshSource,
-    ) -> anyhow::Result<MeshHandle> {
-        log::info!("Loading a mesh from {:?}", source);
+    ) -> anyhow::Result<MeshId> {
+        let MeshSource::File(path) = source;
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if let Some(&mesh) = self.known_meshes.get(&key) {
+            return Ok(mesh);
+        }
 
-        let path = match source {
-            MeshSource::File(path) => {
-                fn calculate_hash(t: &PathBuf) -> u64 {
-                    let mut s = DefaultHasher::new();
-                    t.hash(&mut s);
-                    s.finish()
-                }
-
-                let path_hash = match path.canonicalize() {
-                    Ok(canonical) => calculate_hash(&canonical),
-                    Err(_) => calculate_hash(path),
-                };
-
-                let cached_mesh_name = format!("{:8.8x}", path_hash);
-                let cached_mesh_path = PathBuf::from(format!("/cache/{}.mesh", cached_mesh_name));
-
-                if !canonical_path_from_vfs(&cached_mesh_path).map_or(false, |path| path.exists()) {
-                    kajiya_asset_pipe::process_mesh_asset(
-                        kajiya_asset_pipe::MeshAssetProcessParams {
-                            path: path.clone(),
-                            output_name: cached_mesh_name,
-                            scale: 1.0,
-                        },
-                    )?;
-                }
-
-                cached_mesh_path
-            }
-            MeshSource::Cache(path) => path.clone(),
-        };
-
-        Ok(*self.known_meshes.entry(path.clone()).or_insert_with(|| {
-            world_renderer
-                .add_baked_mesh(path, AddMeshOptions::new())
-                .unwrap()
-        }))
+        log::info!("Loading a mesh from {path:?}");
+        let mesh_data = kajiya_asset::load_gltf(path, 1.0)?;
+        let mesh = world_renderer.add_mesh(&mesh_data, AddMeshOptions::new())?;
+        self.known_meshes.insert(key, mesh);
+        Ok(mesh)
     }
 
     pub(crate) fn add_mesh_instance(
@@ -653,11 +556,11 @@ impl RuntimeState {
         transform: SceneElementTransform,
     ) -> anyhow::Result<()> {
         let mesh = self.load_mesh(world_renderer, &source)?;
-        let inst = world_renderer.add_instance(mesh, transform.affine_transform());
+        let inst = world_renderer.add_instance(mesh, transform.affine_transform())?;
 
         persisted.scene.elements.push(SceneElement {
             source,
-            instance: inst,
+            instance: Some(inst),
             transform,
         });
 
@@ -668,48 +571,35 @@ impl RuntimeState {
         &mut self,
         persisted: &mut PersistedState,
         world_renderer: &mut WorldRenderer,
-        events: &[winit::event::Event<()>],
+        events: &[InputEvent],
     ) {
         for event in events {
-            match event {
-                winit::event::Event::WindowEvent {
-                    window_id: _,
-                    event: WindowEvent::DroppedFile(path),
-                } => {
-                    let extension = path
-                        .extension()
-                        .map_or("".to_string(), |ext| ext.to_string_lossy().into_owned());
+            let InputEvent::Window(WindowEvent::DroppedFile(path)) = event else {
+                continue;
+            };
 
-                    match extension.as_str() {
-                        "hdr" | "exr" => {
-                            // IBL
-                            match world_renderer.ibl.load_image(path) {
-                                Ok(_) => {
-                                    persisted.scene.ibl = Some(path.clone());
-                                }
-                                Err(err) => {
-                                    log::error!("{:#}", err);
-                                }
-                            }
-                        }
-                        "ron" => {
-                            // Scene
-                            if let Err(err) = self.load_scene(persisted, world_renderer, path) {
-                                log::error!("Failed to load scene: {:#}", err);
-                            }
-                        }
-                        "gltf" | "glb" => {
-                            // Mesh
-                            if let Err(err) = self.add_mesh_instance(
-                                persisted,
-                                world_renderer,
-                                MeshSource::File(path.clone()),
-                                SceneElementTransform::IDENTITY,
-                            ) {
-                                log::error!("{:#}", err);
-                            }
-                        }
-                        _ => {}
+            let extension = path
+                .extension()
+                .map_or(String::new(), |ext| ext.to_string_lossy().to_lowercase());
+
+            match extension.as_str() {
+                "hdr" | "exr" => match load_ibl(world_renderer, path) {
+                    Ok(()) => persisted.scene.ibl = Some(path.clone()),
+                    Err(err) => log::error!("{err:#}"),
+                },
+                "ron" => {
+                    if let Err(err) = self.load_scene(persisted, world_renderer, path) {
+                        log::error!("Failed to load scene: {err:#}");
+                    }
+                }
+                "gltf" | "glb" => {
+                    if let Err(err) = self.add_mesh_instance(
+                        persisted,
+                        world_renderer,
+                        MeshSource::File(path.clone()),
+                        SceneElementTransform::IDENTITY,
+                    ) {
+                        log::error!("{err:#}");
                     }
                 }
                 _ => {}
@@ -718,8 +608,30 @@ impl RuntimeState {
     }
 }
 
+/// Loads an equirectangular `.hdr` / `.exr` as the image-based light.
+pub fn load_ibl(world_renderer: &mut WorldRenderer, path: &Path) -> anyhow::Result<()> {
+    let image = kajiya_asset::load_ibl(path)?;
+    world_renderer.ibl_mut().set_image(image)?;
+    Ok(())
+}
+
+/// The file a scene's mesh path refers to.
+fn resolve_mesh_path(scene_path: &Path, mesh: &str) -> PathBuf {
+    if let Some(rest) = mesh.strip_prefix(MESHES_PREFIX) {
+        return Path::new(MESHES_DIR).join(rest);
+    }
+    let path = Path::new(mesh);
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        scene_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub enum LeftClickEditMode {
     MoveSun,
-    //MoveLocalLights,
 }

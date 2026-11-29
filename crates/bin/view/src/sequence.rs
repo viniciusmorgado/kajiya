@@ -1,3 +1,5 @@
+//! Camera and sun keyframes, played back along Catmull-Rom splines.
+
 use kajiya_simple::Vec3;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -30,11 +32,7 @@ impl<T> MemOption<T> {
     where
         T: Copy,
     {
-        if self.is_some {
-            self.item
-        } else {
-            other
-        }
+        if self.is_some { self.item } else { other }
     }
 }
 
@@ -81,7 +79,6 @@ impl Sequence {
 
         // Insert with the same `t` as the previous one, then shift after.
         self.items.insert(idx, SequenceItem::new(prev_t, value));
-
         self.apply_t_delta_from_index(idx, t_delta);
     }
 
@@ -92,31 +89,19 @@ impl Sequence {
     }
 
     pub fn to_playback(&self) -> CameraPlaybackSequence {
+        let spline = |get: fn(&SequenceValue) -> Option<Vec3>| {
+            Spline::new(
+                self.items
+                    .iter()
+                    .filter_map(|k| Some((k.t, get(&k.value)?)))
+                    .collect(),
+            )
+        };
         CameraPlaybackSequence {
             duration: self.items.last().map_or(0.0, |item| item.t),
-            camera_position_spline: splines::Spline::from_iter(self.items.iter().filter_map(|k| {
-                Some(splines::Key::new(
-                    k.t,
-                    k.value.camera_position.as_option()?,
-                    splines::Interpolation::CatmullRom,
-                ))
-            })),
-            camera_direction_spline: splines::Spline::from_iter(self.items.iter().filter_map(
-                |k| {
-                    Some(splines::Key::new(
-                        k.t,
-                        k.value.camera_direction.as_option()?,
-                        splines::Interpolation::CatmullRom,
-                    ))
-                },
-            )),
-            towards_sun_spline: splines::Spline::from_iter(self.items.iter().filter_map(|k| {
-                Some(splines::Key::new(
-                    k.t,
-                    k.value.towards_sun.as_option()?,
-                    splines::Interpolation::CatmullRom,
-                ))
-            })),
+            camera_position_spline: spline(|v| v.camera_position.as_option()),
+            camera_direction_spline: spline(|v| v.camera_direction.as_option()),
+            towards_sun_spline: spline(|v| v.towards_sun.as_option()),
         }
     }
 
@@ -131,7 +116,6 @@ impl Sequence {
             .map_or(0.0, |next| self.items[i].t - next.t);
 
         self.items.remove(i);
-
         self.apply_t_delta_from_index(i, t_delta);
     }
 
@@ -144,7 +128,6 @@ impl Sequence {
                 .map_or(1.0, |p_next| p_next.t - self.items[i].t);
 
             let item = self.items.get_mut(i).unwrap();
-
             let mut item = SequenceItemMut {
                 value: &mut item.value,
                 duration,
@@ -153,7 +136,6 @@ impl Sequence {
             callback(i, &mut item);
 
             item.duration = item.duration.max(0.01);
-
             if item.duration != duration {
                 let shift = item.duration - duration;
                 self.apply_t_delta_from_index(i + 1, shift);
@@ -162,27 +144,84 @@ impl Sequence {
     }
 }
 
+/// A Catmull-Rom spline through `(t, value)` keys sorted by `t`, clamped to
+/// the first and last keys outside their range.
+struct Spline {
+    keys: Vec<(f32, Vec3)>,
+}
+
+impl Spline {
+    fn new(keys: Vec<(f32, Vec3)>) -> Self {
+        Self { keys }
+    }
+
+    fn clamped_sample(&self, t: f32) -> Option<Vec3> {
+        let keys = &self.keys;
+        let (first, last) = (keys.first()?, keys.last()?);
+        if t <= first.0 {
+            return Some(first.1);
+        }
+        if t >= last.0 {
+            return Some(last.1);
+        }
+
+        let i = keys.partition_point(|k| k.0 <= t) - 1;
+        let (t1, p1) = keys[i];
+        let (t2, p2) = keys[i + 1];
+        let p0 = keys[i.saturating_sub(1)].1;
+        let p3 = keys.get(i + 2).map_or(p2, |k| k.1);
+
+        let u = if t2 > t1 { (t - t1) / (t2 - t1) } else { 0.0 };
+        let u2 = u * u;
+        let u3 = u2 * u;
+        Some(
+            0.5 * ((2.0 * p1)
+                + (p2 - p0) * u
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+                + (3.0 * p1 - p0 - 3.0 * p2 + p3) * u3),
+        )
+    }
+}
+
 pub struct CameraPlaybackSequence {
     duration: f32,
-    camera_position_spline: splines::Spline<f32, Vec3>,
-    camera_direction_spline: splines::Spline<f32, Vec3>,
-    towards_sun_spline: splines::Spline<f32, Vec3>,
+    camera_position_spline: Spline,
+    camera_direction_spline: Spline,
+    towards_sun_spline: Spline,
 }
 
 impl CameraPlaybackSequence {
-    pub fn sample(&mut self, t: f32) -> Option<SequenceFullValue> {
+    pub fn sample(&self, t: f32) -> Option<SequenceFullValue> {
         if t > self.duration {
             return None;
         }
 
-        let camera_position = self.camera_position_spline.clamped_sample(t)?;
-        let camera_direction = self.camera_direction_spline.clamped_sample(t)?;
-        let towards_sun = self.towards_sun_spline.clamped_sample(t)?;
-
         Some(SequenceFullValue {
-            camera_position,
-            camera_direction,
-            towards_sun,
+            camera_position: self.camera_position_spline.clamped_sample(t)?,
+            camera_direction: self.camera_direction_spline.clamped_sample(t)?,
+            towards_sun: self.towards_sun_spline.clamped_sample(t)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spline_passes_through_its_keys() {
+        let spline = Spline::new(vec![
+            (0.0, Vec3::ZERO),
+            (1.0, Vec3::X),
+            (2.0, Vec3::new(1.0, 1.0, 0.0)),
+        ]);
+        assert_eq!(spline.clamped_sample(-1.0), Some(Vec3::ZERO));
+        assert!(
+            spline
+                .clamped_sample(1.0)
+                .unwrap()
+                .abs_diff_eq(Vec3::X, 1e-6)
+        );
+        assert_eq!(spline.clamped_sample(5.0), Some(Vec3::new(1.0, 1.0, 0.0)));
     }
 }

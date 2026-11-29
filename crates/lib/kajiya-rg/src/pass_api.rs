@@ -1,56 +1,36 @@
-use std::{cell::UnsafeCell, sync::Arc};
+//! What a pass render closure works with: the command buffer, the frame's
+//! resources, and pipeline binding.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0);
+//! render passes and framebuffers are replaced by dynamic rendering
+//! ([`RenderPassApi::begin_rendering`]).
 
-use arrayvec::ArrayVec;
-
-use super::{
-    Buffer, GpuRt, GpuSrv, GpuUav, GraphRawResourceHandle, Image, Ref, ResourceRegistry,
-    RgComputePipelineHandle, RgRasterPipelineHandle, RgRtPipelineHandle,
-};
-
+use crate::error::RenderGraphError;
+use crate::graph::{RgComputePipelineHandle, RgRasterPipelineHandle, RgRtPipelineHandle};
+use crate::resource::{GpuRt, GpuSrv, GpuUav, GraphRawResourceHandle, Ref};
+use crate::resource_registry::ResourceRegistry;
 use kajiya_backend::{
-    ash::vk,
-    chunky_list::TempList,
-    dynamic_constants::{
-        DynamicConstants, MAX_DYNAMIC_CONSTANTS_BYTES_PER_DISPATCH,
-        MAX_DYNAMIC_CONSTANTS_STORAGE_BUFFER_BYTES,
-    },
-    vulkan::{
-        device::{CommandBuffer, Device},
-        image::*,
-        ray_tracing::{RayTracingAcceleration, RayTracingPipeline},
-        shader::{
-            ComputePipeline, FramebufferCacheKey, RasterPipeline, ShaderPipelineCommon,
-            MAX_COLOR_ATTACHMENTS,
-        },
-    },
-    BackendError,
+    Buffer, CommandBuffer, ComputePipeline, Device, Image, ImageView, ImageViewDesc,
+    RasterPipeline, RayTracingAcceleration, RayTracingPipeline, command::ColorAttachment,
+    command::DepthAttachment, dynamic_constants::DynamicConstants,
+    dynamic_constants::MAX_DYNAMIC_CONSTANTS_BYTES_PER_DISPATCH,
+    dynamic_constants::MAX_DYNAMIC_CONSTANTS_STORAGE_BUFFER_BYTES, pipeline::DescriptorSet,
+    pipeline::DescriptorSetBinding, pipeline::PipelineCommon,
 };
+use std::sync::Arc;
 
-pub struct RenderPassApi<'a, 'exec_params, 'constants> {
-    pub cb: &'a CommandBuffer,
-    pub resources: &'a mut ResourceRegistry<'exec_params, 'constants>,
+/// Handed to a pass render closure.
+pub struct RenderPassApi<'a, 'cb, 'exec> {
+    pub cb: &'a mut CommandBuffer<'cb>,
+    pub resources: &'a mut ResourceRegistry<'exec>,
 }
 
-pub enum DescriptorSetBinding {
-    Image(vk::DescriptorImageInfo),
-    ImageArray(Vec<vk::DescriptorImageInfo>),
-    Buffer(vk::DescriptorBufferInfo),
-    RayTracingAcceleration(vk::AccelerationStructureKHR),
-    DynamicBuffer {
-        buffer: vk::DescriptorBufferInfo,
-        offset: u32,
-    },
-    DynamicStorageBuffer {
-        buffer: vk::DescriptorBufferInfo,
-        offset: u32,
-    },
-}
-
+/// Bindings of one pipeline bind: descriptor sets built from graph
+/// resources, plus long-lived sets bound as they are.
 #[derive(Default)]
 pub struct RenderPassCommonShaderPipelineBinding<'a> {
-    // TODO: fixed size
     bindings: Vec<(u32, &'a [RenderPassBinding])>,
-    raw_bindings: Vec<(u32, vk::DescriptorSet)>,
+    raw_bindings: Vec<(u32, DescriptorSet)>,
 }
 
 pub struct RenderPassPipelineBinding<'a, HandleType> {
@@ -66,13 +46,15 @@ impl<'a, HandleType> RenderPassPipelineBinding<'a, HandleType> {
         }
     }
 
+    /// Fills set `set_idx`; element `i` of `bindings` is binding `i`.
     pub fn descriptor_set(mut self, set_idx: u32, bindings: &'a [RenderPassBinding]) -> Self {
         self.binding.bindings.push((set_idx, bindings));
         self
     }
 
-    pub fn raw_descriptor_set(mut self, set_idx: u32, binding: vk::DescriptorSet) -> Self {
-        self.binding.raw_bindings.push((set_idx, binding));
+    /// Binds a long-lived set (e.g. the bindless set 1) as set `set_idx`.
+    pub fn raw_descriptor_set(mut self, set_idx: u32, set: DescriptorSet) -> Self {
+        self.binding.raw_bindings.push((set_idx, set));
         self
     }
 }
@@ -99,8 +81,96 @@ impl IntoRenderPassPipelineBinding for RgRtPipelineHandle {
     }
 }
 
-impl<'a, 'exec_params, 'constants> RenderPassApi<'a, 'exec_params, 'constants> {
-    pub fn device(&self) -> &Device {
+/// How a color attachment starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColorLoadOp {
+    /// Keep the previous contents.
+    Load,
+    /// Clear to this color.
+    Clear([f32; 4]),
+    /// The previous contents are not needed.
+    DontCare,
+}
+
+/// A color attachment of [`RenderPassApi::begin_rendering`].
+#[derive(Clone, Copy, Debug)]
+pub struct RenderPassColorAttachment {
+    pub image: Ref<Image, GpuRt>,
+    pub view_desc: ImageViewDesc,
+    pub load_op: ColorLoadOp,
+}
+
+impl RenderPassColorAttachment {
+    pub fn load(image: Ref<Image, GpuRt>) -> Self {
+        Self {
+            image,
+            view_desc: ImageViewDesc::default(),
+            load_op: ColorLoadOp::Load,
+        }
+    }
+
+    pub fn clear(image: Ref<Image, GpuRt>, color: [f32; 4]) -> Self {
+        Self {
+            load_op: ColorLoadOp::Clear(color),
+            ..Self::load(image)
+        }
+    }
+
+    pub fn dont_care(image: Ref<Image, GpuRt>) -> Self {
+        Self {
+            load_op: ColorLoadOp::DontCare,
+            ..Self::load(image)
+        }
+    }
+
+    pub fn view_desc(mut self, view_desc: ImageViewDesc) -> Self {
+        self.view_desc = view_desc;
+        self
+    }
+}
+
+/// The depth attachment of [`RenderPassApi::begin_rendering`].
+#[derive(Clone, Copy, Debug)]
+pub struct RenderPassDepthAttachment {
+    pub image: Ref<Image, GpuRt>,
+    pub view_desc: ImageViewDesc,
+    /// Clear to this depth; `None` keeps the previous contents.
+    pub clear: Option<f32>,
+    /// Depth test only (declare it with
+    /// [`PassBuilder::raster_read`](super::PassBuilder::raster_read)).
+    pub read_only: bool,
+}
+
+impl RenderPassDepthAttachment {
+    pub fn load(image: Ref<Image, GpuRt>) -> Self {
+        Self {
+            image,
+            view_desc: ImageViewDesc::default(),
+            clear: None,
+            read_only: false,
+        }
+    }
+
+    pub fn clear(image: Ref<Image, GpuRt>, depth: f32) -> Self {
+        Self {
+            clear: Some(depth),
+            ..Self::load(image)
+        }
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub fn view_desc(mut self, view_desc: ImageViewDesc) -> Self {
+        self.view_desc = view_desc;
+        self
+    }
+}
+
+impl<'a, 'cb, 'exec> RenderPassApi<'a, 'cb, 'exec> {
+    pub fn device(&self) -> &Arc<Device> {
         self.resources.execution_params.device
     }
 
@@ -111,386 +181,265 @@ impl<'a, 'exec_params, 'constants> RenderPassApi<'a, 'exec_params, 'constants> {
     pub fn bind_compute_pipeline<'s>(
         &'s mut self,
         binding: RenderPassPipelineBinding<'_, RgComputePipelineHandle>,
-    ) -> Result<BoundComputePipeline<'s, 'a, 'exec_params, 'constants>, BackendError> {
-        let device = self.resources.execution_params.device;
-        let pipeline_arc = self.resources.compute_pipeline(binding.pipeline);
-
-        self.bind_pipeline_common(device, pipeline_arc.as_ref(), &binding.binding)?;
-
+    ) -> Result<BoundComputePipeline<'s, 'a, 'cb, 'exec>, RenderGraphError> {
+        let pipeline = self.resources.compute_pipeline(binding.pipeline);
+        self.cb.bind_compute_pipeline(&pipeline);
+        bind_pipeline_common(self.cb, self.resources, &pipeline.common, &binding.binding)?;
         Ok(BoundComputePipeline {
             api: self,
-            pipeline: pipeline_arc,
+            pipeline,
         })
     }
 
     pub fn bind_raster_pipeline<'s>(
-        &'s self,
+        &'s mut self,
         binding: RenderPassPipelineBinding<'_, RgRasterPipelineHandle>,
-    ) -> Result<BoundRasterPipeline<'s, 'a, 'exec_params, 'constants>, BackendError> {
-        let device = self.resources.execution_params.device;
-        let pipeline_arc = self.resources.raster_pipeline(binding.pipeline);
-
-        self.bind_pipeline_common(device, pipeline_arc.as_ref(), &binding.binding)?;
-
+    ) -> Result<BoundRasterPipeline<'s, 'a, 'cb, 'exec>, RenderGraphError> {
+        let pipeline = self.resources.raster_pipeline(binding.pipeline);
+        self.cb.bind_raster_pipeline(&pipeline);
+        bind_pipeline_common(self.cb, self.resources, &pipeline.common, &binding.binding)?;
         Ok(BoundRasterPipeline {
             api: self,
-            pipeline: pipeline_arc,
+            pipeline,
         })
     }
 
     pub fn bind_ray_tracing_pipeline<'s>(
         &'s mut self,
         binding: RenderPassPipelineBinding<'_, RgRtPipelineHandle>,
-    ) -> Result<BoundRayTracingPipeline<'s, 'a, 'exec_params, 'constants>, BackendError> {
-        let device = self.resources.execution_params.device;
-        let pipeline_arc = self.resources.ray_tracing_pipeline(binding.pipeline);
-
-        self.bind_pipeline_common(device, pipeline_arc.as_ref(), &binding.binding)?;
-
+    ) -> Result<BoundRayTracingPipeline<'s, 'a, 'cb, 'exec>, RenderGraphError> {
+        let pipeline = self.resources.ray_tracing_pipeline(binding.pipeline);
+        self.cb.bind_ray_tracing_pipeline(&pipeline);
+        bind_pipeline_common(self.cb, self.resources, &pipeline.common, &binding.binding)?;
         Ok(BoundRayTracingPipeline {
             api: self,
-            pipeline: pipeline_arc,
+            pipeline,
         })
     }
 
-    fn bind_pipeline_common(
-        &self,
-        device: &Device,
-        pipeline: &ShaderPipelineCommon,
-        binding: &RenderPassCommonShaderPipelineBinding,
-    ) -> Result<(), BackendError> {
-        unsafe {
-            device.raw.cmd_bind_pipeline(
-                self.cb.raw,
-                pipeline.pipeline_bind_point,
-                pipeline.pipeline,
-            );
-        }
-
-        // Bind frame constants
-        if pipeline
-            .set_layout_info
-            .get(2)
-            .map(|set| !set.is_empty())
-            .unwrap_or_default()
-        {
-            unsafe {
-                device.raw.cmd_bind_descriptor_sets(
-                    self.cb.raw,
-                    pipeline.pipeline_bind_point,
-                    pipeline.pipeline_layout,
-                    2,
-                    &[self.resources.execution_params.frame_descriptor_set],
-                    &[
-                        self.resources
-                            .execution_params
-                            .frame_constants_layout
-                            .globals_offset,
-                        self.resources
-                            .execution_params
-                            .frame_constants_layout
-                            .instance_dynamic_parameters_offset,
-                        self.resources
-                            .execution_params
-                            .frame_constants_layout
-                            .triangle_lights_offset,
-                    ],
-                );
-            }
-        }
-
-        for (set_idx, bindings) in &binding.bindings {
-            let set_idx = *set_idx;
-            if pipeline.set_layout_info.get(set_idx as usize).is_none() {
-                continue;
-            }
-
-            let bindings: Result<Vec<_>, BackendError> = bindings
-                .iter()
-                .map(|binding| {
-                    Ok(match binding {
-                        RenderPassBinding::Image(image) => DescriptorSetBinding::Image(
-                            vk::DescriptorImageInfo::builder()
-                                .image_layout(image.image_layout)
-                                .image_view(
-                                    self.resources.image_view(image.handle, &image.view_desc)?,
-                                )
-                                .build(),
-                        ),
-                        RenderPassBinding::ImageArray(images) => DescriptorSetBinding::ImageArray(
-                            images
-                                .iter()
-                                .map(|image| {
-                                    Ok(vk::DescriptorImageInfo::builder()
-                                        .image_layout(image.image_layout)
-                                        .image_view(
-                                            self.resources
-                                                .image_view(image.handle, &image.view_desc)?,
-                                        )
-                                        .build())
-                                })
-                                .collect::<Result<Vec<_>, BackendError>>()?,
-                        ),
-                        RenderPassBinding::Buffer(buffer) => DescriptorSetBinding::Buffer(
-                            vk::DescriptorBufferInfo::builder()
-                                .buffer(
-                                    self.resources
-                                        .buffer_from_raw_handle::<GpuSrv>(buffer.handle)
-                                        .raw,
-                                )
-                                .range(vk::WHOLE_SIZE)
-                                .build(),
-                        ),
-                        RenderPassBinding::RayTracingAcceleration(acc) => {
-                            DescriptorSetBinding::RayTracingAcceleration(
-                                self.resources
-                                    .rt_acceleration_from_raw_handle::<GpuSrv>(acc.handle)
-                                    .raw,
-                            )
-                        }
-                        RenderPassBinding::DynamicConstants(offset) => {
-                            DescriptorSetBinding::DynamicBuffer {
-                                buffer: vk::DescriptorBufferInfo::builder()
-                                    .buffer(self.resources.dynamic_constants.buffer.raw)
-                                    .range(MAX_DYNAMIC_CONSTANTS_BYTES_PER_DISPATCH as u64)
-                                    .build(),
-                                offset: *offset,
-                            }
-                        }
-                        RenderPassBinding::DynamicConstantsStorageBuffer(offset) => {
-                            DescriptorSetBinding::DynamicStorageBuffer {
-                                buffer: vk::DescriptorBufferInfo::builder()
-                                    .buffer(self.resources.dynamic_constants.buffer.raw)
-                                    .range(MAX_DYNAMIC_CONSTANTS_STORAGE_BUFFER_BYTES as u64)
-                                    .build(),
-                                offset: *offset,
-                            }
-                        }
-                    })
-                })
-                .collect();
-            let bindings = bindings?;
-
-            bind_descriptor_set(
-                self.resources.execution_params.device,
-                self.cb,
-                &pipeline,
-                set_idx,
-                &bindings,
-            );
-        }
-
-        for (set_idx, binding) in &binding.raw_bindings {
-            let set_idx = *set_idx;
-            if pipeline.set_layout_info.get(set_idx as usize).is_none() {
-                continue;
-            }
-
-            unsafe {
-                self.resources
-                    .execution_params
-                    .device
-                    .raw
-                    .cmd_bind_descriptor_sets(
-                        self.cb.raw,
-                        pipeline.pipeline_bind_point,
-                        pipeline.pipeline_layout,
-                        set_idx,
-                        std::slice::from_ref(binding),
-                        &[],
-                    );
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn begin_render_pass(
+    /// Starts dynamic rendering into the given attachments (declared with
+    /// [`PassBuilder::raster`](super::PassBuilder::raster) / `raster_read`). The bound raster
+    /// pipeline's attachment formats must match.
+    pub fn begin_rendering(
         &mut self,
-        render_pass: &kajiya_backend::vulkan::shader::RenderPass,
-        dims: [u32; 2],
-        color_attachments: &[(Ref<Image, GpuRt>, &ImageViewDesc)],
-        depth_attachment: Option<(Ref<Image, GpuRt>, &ImageViewDesc)>,
-    ) -> Result<(), BackendError> {
-        let device = self.resources.execution_params.device;
-
-        let framebuffer = render_pass
-            .framebuffer_cache
-            .get_or_create(
-                &device.raw,
-                FramebufferCacheKey::new(
-                    dims,
-                    color_attachments.iter().map(|(a, _)| {
-                        &self.resources.image_from_raw_handle::<GpuRt>(a.handle).desc
-                    }),
-                    depth_attachment.as_ref().map(|(a, _)| {
-                        &self.resources.image_from_raw_handle::<GpuRt>(a.handle).desc
-                    }),
-                ),
-            )
-            .unwrap();
-
-        // Bind images to the imageless framebuffer
-        let image_attachments: Result<
-            ArrayVec<[vk::ImageView; MAX_COLOR_ATTACHMENTS + 1]>,
-            BackendError,
-        > = color_attachments
+        extent: [u32; 2],
+        color_attachments: &[RenderPassColorAttachment],
+        depth_attachment: Option<RenderPassDepthAttachment>,
+    ) -> Result<(), RenderGraphError> {
+        let color = color_attachments
             .iter()
-            .chain(depth_attachment.as_ref().into_iter())
-            .map(|(img, view)| self.resources.image_view(img.handle, view))
-            .collect();
-        let image_attachments = image_attachments?;
-
-        let mut pass_attachment_desc =
-            vk::RenderPassAttachmentBeginInfoKHR::builder().attachments(&image_attachments);
-
-        let [width, height] = dims;
-
-        //.clear_values(&clear_values)
-        let pass_begin_desc = vk::RenderPassBeginInfo::builder()
-            .render_pass(render_pass.raw)
-            .framebuffer(framebuffer)
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: width as _,
-                    height: height as _,
-                },
+            .map(|a| {
+                Ok(ColorAttachment {
+                    view: self.resources.image_view(a.image.handle, &a.view_desc)?,
+                    clear: match a.load_op {
+                        ColorLoadOp::Clear(color) => Some(color),
+                        _ => None,
+                    },
+                    load: a.load_op == ColorLoadOp::Load,
+                })
             })
-            .push_next(&mut pass_attachment_desc);
-
-        unsafe {
-            device.raw.cmd_begin_render_pass(
-                self.cb.raw,
-                &pass_begin_desc,
-                vk::SubpassContents::INLINE,
-            );
-        }
-
+            .collect::<Result<Vec<_>, RenderGraphError>>()?;
+        let depth = depth_attachment
+            .map(|a| -> Result<_, RenderGraphError> {
+                Ok(DepthAttachment {
+                    view: self.resources.image_view(a.image.handle, &a.view_desc)?,
+                    clear: a.clear,
+                    read_only: a.read_only,
+                })
+            })
+            .transpose()?;
+        self.cb.begin_rendering(extent, &color, depth);
         Ok(())
     }
 
-    pub fn end_render_pass(&mut self) {
-        let device = self.resources.execution_params.device;
-        unsafe {
-            device.raw.cmd_end_render_pass(self.cb.raw);
-        }
+    pub fn end_rendering(&mut self) {
+        self.cb.end_rendering();
     }
 
-    pub fn set_default_view_and_scissor(&mut self, [width, height]: [u32; 2]) {
-        let raw_device = &self.resources.execution_params.device.raw;
-        let cb_raw = self.cb.raw;
-
-        unsafe {
-            raw_device.cmd_set_viewport(
-                cb_raw,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: (height as f32),
-                    width: width as _,
-                    height: -(height as f32),
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-
-            raw_device.cmd_set_scissor(
-                cb_raw,
-                0,
-                &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: width as _,
-                        height: height as _,
-                    },
-                }],
-            );
-        }
+    /// Full-target viewport (Y up) and scissor.
+    pub fn set_default_view_and_scissor(&mut self, extent: [u32; 2]) {
+        self.cb.set_default_viewport_and_scissor(extent);
     }
 }
 
-pub struct BoundComputePipeline<'api, 'a, 'exec_params, 'constants> {
-    api: &'api mut RenderPassApi<'a, 'exec_params, 'constants>,
+fn bind_pipeline_common(
+    cb: &mut CommandBuffer<'_>,
+    resources: &ResourceRegistry<'_>,
+    pipeline: &PipelineCommon,
+    binding: &RenderPassCommonShaderPipelineBinding<'_>,
+) -> Result<(), RenderGraphError> {
+    // Frame constants.
+    if pipeline.uses_set(2) {
+        let layout = resources.execution_params.frame_constants_layout;
+        cb.bind_raw_descriptor_set(
+            pipeline,
+            2,
+            resources.execution_params.frame_descriptor_set,
+            &[
+                layout.globals_offset,
+                layout.instance_dynamic_parameters_offset,
+                layout.triangle_lights_offset,
+            ],
+        );
+    }
+
+    for &(set_idx, bindings) in &binding.bindings {
+        // Image arrays need storage that outlives the binding list.
+        let arrays = bindings
+            .iter()
+            .filter_map(|b| match b {
+                RenderPassBinding::ImageArray(images) => Some(
+                    images
+                        .iter()
+                        .map(|image| resources.image_view(image.handle, &image.view_desc))
+                        .collect::<Result<Vec<ImageView>, _>>(),
+                ),
+                _ => None,
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut arrays = arrays.iter();
+
+        let mut resolved: Vec<DescriptorSetBinding<'_>> = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            resolved.push(match b {
+                RenderPassBinding::Image(image) => {
+                    let view = resources.image_view(image.handle, &image.view_desc)?;
+                    if image.storage {
+                        DescriptorSetBinding::StorageImage(view)
+                    } else {
+                        DescriptorSetBinding::SampledImage(view)
+                    }
+                }
+                RenderPassBinding::ImageArray(images) => {
+                    let views = arrays.next().expect("one view list per image array");
+                    if images.first().is_some_and(|i| i.storage) {
+                        DescriptorSetBinding::StorageImageArray(views)
+                    } else {
+                        DescriptorSetBinding::SampledImageArray(views)
+                    }
+                }
+                RenderPassBinding::Buffer(buffer) => DescriptorSetBinding::StorageBuffer(
+                    resources.buffer_from_raw_handle(buffer.handle),
+                ),
+                RenderPassBinding::RayTracingAcceleration(accel) => {
+                    DescriptorSetBinding::AccelerationStructure(
+                        resources.rt_acceleration_from_raw_handle(accel.handle),
+                    )
+                }
+                RenderPassBinding::DynamicConstants(offset) => {
+                    DescriptorSetBinding::DynamicUniform {
+                        buffer: &resources.dynamic_constants.buffer,
+                        range: MAX_DYNAMIC_CONSTANTS_BYTES_PER_DISPATCH as u64,
+                        offset: *offset,
+                    }
+                }
+                RenderPassBinding::DynamicConstantsStorageBuffer(offset) => {
+                    DescriptorSetBinding::DynamicStorage {
+                        buffer: &resources.dynamic_constants.buffer,
+                        range: MAX_DYNAMIC_CONSTANTS_STORAGE_BUFFER_BYTES as u64,
+                        offset: *offset,
+                    }
+                }
+            });
+        }
+        cb.bind_descriptor_set(pipeline, set_idx, &resolved)?;
+    }
+
+    for &(set_idx, set) in &binding.raw_bindings {
+        cb.bind_raw_descriptor_set(pipeline, set_idx, set, &[]);
+    }
+
+    Ok(())
+}
+
+pub struct BoundComputePipeline<'api, 'a, 'cb, 'exec> {
+    api: &'api mut RenderPassApi<'a, 'cb, 'exec>,
     pipeline: Arc<ComputePipeline>,
 }
 
-impl<'api, 'a, 'exec_params, 'constants> BoundComputePipeline<'api, 'a, 'exec_params, 'constants> {
-    pub fn dispatch(&self, threads: [u32; 3]) {
-        let group_size = self.pipeline.group_size;
-
-        unsafe {
-            self.api.device().raw.cmd_dispatch(
-                self.api.cb.raw,
-                (threads[0] + group_size[0] - 1) / group_size[0],
-                (threads[1] + group_size[1] - 1) / group_size[1],
-                (threads[2] + group_size[2] - 1) / group_size[2],
-            );
-        }
+impl BoundComputePipeline<'_, '_, '_, '_> {
+    pub fn pipeline(&self) -> &Arc<ComputePipeline> {
+        &self.pipeline
     }
 
-    pub fn dispatch_indirect(&self, args_buffer: Ref<Buffer, GpuSrv>, args_buffer_offset: u64) {
-        unsafe {
-            self.api.device().raw.cmd_dispatch_indirect(
-                self.api.cb.raw,
-                self.api.resources.buffer(args_buffer).raw,
-                args_buffer_offset,
-            );
-        }
+    /// Dispatches enough workgroups to cover `threads` invocations.
+    pub fn dispatch(&mut self, threads: [u32; 3]) {
+        self.api.cb.dispatch(&self.pipeline, threads);
     }
 
-    pub fn push_constants(&self, command_buffer: vk::CommandBuffer, offset: u32, constants: &[u8]) {
-        unsafe {
-            self.api
-                .resources
-                .execution_params
-                .device
-                .raw
-                .cmd_push_constants(
-                    command_buffer,
-                    self.pipeline.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    offset,
-                    constants,
-                )
-        }
+    pub fn dispatch_indirect(&mut self, args_buffer: Ref<Buffer, GpuSrv>, args_buffer_offset: u64) {
+        let api = &mut *self.api;
+        api.cb
+            .dispatch_indirect(api.resources.buffer(args_buffer), args_buffer_offset);
+    }
+
+    pub fn push_constants(&mut self, offset: u32, constants: &[u8]) {
+        self.api
+            .cb
+            .push_constants(&self.pipeline.common, offset, constants);
     }
 }
 
-pub struct BoundRasterPipeline<'api, 'a, 'exec_params, 'constants> {
-    api: &'api RenderPassApi<'a, 'exec_params, 'constants>,
+pub struct BoundRasterPipeline<'api, 'a, 'cb, 'exec> {
+    api: &'api mut RenderPassApi<'a, 'cb, 'exec>,
     pipeline: Arc<RasterPipeline>,
 }
 
-impl<'api, 'a, 'exec_params, 'constants> BoundRasterPipeline<'api, 'a, 'exec_params, 'constants> {
-    pub fn push_constants(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        stage_flags: vk::ShaderStageFlags,
-        offset: u32,
-        constants: &[u8],
+impl<'cb> BoundRasterPipeline<'_, '_, 'cb, '_> {
+    pub fn pipeline(&self) -> &Arc<RasterPipeline> {
+        &self.pipeline
+    }
+
+    pub fn push_constants(&mut self, offset: u32, constants: &[u8]) {
+        self.api
+            .cb
+            .push_constants(&self.pipeline.common, offset, constants);
+    }
+
+    /// The command buffer, for draws.
+    pub fn cb(&mut self) -> &mut CommandBuffer<'cb> {
+        self.api.cb
+    }
+
+    /// The frame's resources, e.g. to fetch index or argument buffers.
+    pub fn resources(&self) -> &ResourceRegistry<'_> {
+        self.api.resources
+    }
+}
+
+pub struct BoundRayTracingPipeline<'api, 'a, 'cb, 'exec> {
+    api: &'api mut RenderPassApi<'a, 'cb, 'exec>,
+    pipeline: Arc<RayTracingPipeline>,
+}
+
+impl BoundRayTracingPipeline<'_, '_, '_, '_> {
+    pub fn pipeline(&self) -> &Arc<RayTracingPipeline> {
+        &self.pipeline
+    }
+
+    pub fn trace_rays(&mut self, threads: [u32; 3]) {
+        self.api.cb.trace_rays(&self.pipeline, threads);
+    }
+
+    pub fn trace_rays_indirect(
+        &mut self,
+        args_buffer: Ref<Buffer, GpuSrv>,
+        args_buffer_offset: u64,
     ) {
-        unsafe {
-            self.api
-                .resources
-                .execution_params
-                .device
-                .raw
-                .cmd_push_constants(
-                    command_buffer,
-                    self.pipeline.pipeline_layout,
-                    stage_flags,
-                    offset,
-                    constants,
-                )
-        }
+        let api = &mut *self.api;
+        api.cb.trace_rays_indirect(
+            &self.pipeline,
+            api.resources.buffer(args_buffer),
+            args_buffer_offset,
+        );
     }
 }
 
 pub struct RenderPassImageBinding {
     handle: GraphRawResourceHandle,
     view_desc: ImageViewDesc,
-    image_layout: vk::ImageLayout,
+    /// Bound as a storage image (written) rather than a sampled one.
+    storage: bool,
 }
 
 pub struct RenderPassBufferBinding {
@@ -501,93 +450,47 @@ pub struct RenderPassRayTracingAccelerationBinding {
     handle: GraphRawResourceHandle,
 }
 
+/// One slot of a descriptor set built from graph resources.
 pub enum RenderPassBinding {
     Image(RenderPassImageBinding),
     ImageArray(Vec<RenderPassImageBinding>),
     Buffer(RenderPassBufferBinding),
     RayTracingAcceleration(RenderPassRayTracingAccelerationBinding),
+    /// A uniform block in the dynamic constants buffer, at this offset.
     DynamicConstants(u32),
+    /// A storage block in the dynamic constants buffer, at this offset.
     DynamicConstantsStorageBuffer(u32),
 }
 
-pub struct BoundRayTracingPipeline<'api, 'a, 'exec_params, 'constants> {
-    api: &'api mut RenderPassApi<'a, 'exec_params, 'constants>,
-    pipeline: Arc<RayTracingPipeline>,
-}
-
-impl<'api, 'a, 'exec_params, 'constants>
-    BoundRayTracingPipeline<'api, 'a, 'exec_params, 'constants>
-{
-    pub fn trace_rays(&self, threads: [u32; 3]) {
-        unsafe {
-            self.api.device().ray_tracing_pipeline_ext.cmd_trace_rays(
-                self.api.cb.raw,
-                &self.pipeline.sbt.raygen_shader_binding_table,
-                &self.pipeline.sbt.miss_shader_binding_table,
-                &self.pipeline.sbt.hit_shader_binding_table,
-                &self.pipeline.sbt.callable_shader_binding_table,
-                threads[0],
-                threads[1],
-                threads[2],
-            );
-        }
-    }
-
-    pub fn trace_rays_indirect(&self, args_buffer: Ref<Buffer, GpuSrv>, args_buffer_offset: u64) {
-        let indirect_device_address = self
-            .api
-            .resources
-            .buffer(args_buffer)
-            .device_address(self.api.device())
-            + args_buffer_offset;
-
-        unsafe {
-            self.api
-                .device()
-                .ray_tracing_pipeline_ext
-                .cmd_trace_rays_indirect(
-                    self.api.cb.raw,
-                    std::slice::from_ref(&self.pipeline.sbt.raygen_shader_binding_table),
-                    std::slice::from_ref(&self.pipeline.sbt.miss_shader_binding_table),
-                    std::slice::from_ref(&self.pipeline.sbt.hit_shader_binding_table),
-                    std::slice::from_ref(&self.pipeline.sbt.callable_shader_binding_table),
-                    indirect_device_address,
-                );
-        }
-    }
-}
-
+/// A pass reference that can fill a descriptor slot.
 pub trait BindRgRef {
     fn bind(&self) -> RenderPassBinding;
 }
 
 impl BindRgRef for Ref<Image, GpuSrv> {
     fn bind(&self) -> RenderPassBinding {
-        self.bind_view(ImageViewDescBuilder::default())
+        self.bind_view(ImageViewDesc::default())
     }
 }
 
 impl Ref<Image, GpuSrv> {
-    pub fn bind_view(&self, view_desc: ImageViewDescBuilder) -> RenderPassBinding {
+    pub fn bind_view(&self, view_desc: ImageViewDesc) -> RenderPassBinding {
         RenderPassBinding::Image(RenderPassImageBinding {
             handle: self.handle,
-            view_desc: view_desc.build().unwrap(),
-            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            view_desc,
+            storage: false,
         })
     }
 }
 
 impl BindRgRef for Vec<Ref<Image, GpuSrv>> {
     fn bind(&self) -> RenderPassBinding {
-        let view_desc = ImageViewDesc::default();
-
         RenderPassBinding::ImageArray(
             self.iter()
-                .copied()
-                .map(|handle| RenderPassImageBinding {
-                    handle: handle.handle,
-                    view_desc,
-                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                .map(|image| RenderPassImageBinding {
+                    handle: image.handle,
+                    view_desc: ImageViewDesc::default(),
+                    storage: false,
                 })
                 .collect(),
         )
@@ -596,16 +499,16 @@ impl BindRgRef for Vec<Ref<Image, GpuSrv>> {
 
 impl BindRgRef for Ref<Image, GpuUav> {
     fn bind(&self) -> RenderPassBinding {
-        self.bind_view(ImageViewDescBuilder::default())
+        self.bind_view(ImageViewDesc::default())
     }
 }
 
 impl Ref<Image, GpuUav> {
-    pub fn bind_view(&self, view_desc: ImageViewDescBuilder) -> RenderPassBinding {
+    pub fn bind_view(&self, view_desc: ImageViewDesc) -> RenderPassBinding {
         RenderPassBinding::Image(RenderPassImageBinding {
             handle: self.handle,
-            view_desc: view_desc.build().unwrap(),
-            image_layout: vk::ImageLayout::GENERAL,
+            view_desc,
+            storage: true,
         })
     }
 }
@@ -631,137 +534,5 @@ impl BindRgRef for Ref<RayTracingAcceleration, GpuSrv> {
         RenderPassBinding::RayTracingAcceleration(RenderPassRayTracingAccelerationBinding {
             handle: self.handle,
         })
-    }
-}
-
-fn bind_descriptor_set(
-    device: &Device,
-    cb: &CommandBuffer,
-    pipeline: &impl std::ops::Deref<Target = ShaderPipelineCommon>,
-    set_index: u32,
-    bindings: &[DescriptorSetBinding],
-) {
-    let shader_set_info = if let Some(info) = pipeline.set_layout_info.get(set_index as usize) {
-        info
-    } else {
-        println!(
-            "bind_descriptor_set: set index {} does not exist",
-            set_index
-        );
-        return;
-    };
-
-    let image_info = TempList::new();
-    let buffer_info = TempList::new();
-    let accel_info: TempList<UnsafeCell<vk::WriteDescriptorSetAccelerationStructureKHR>> =
-        TempList::new();
-
-    let raw_device = &device.raw;
-
-    let descriptor_pool = {
-        let descriptor_pool_create_info = vk::DescriptorPoolCreateInfo::builder()
-            .max_sets(1)
-            .pool_sizes(&pipeline.descriptor_pool_sizes);
-
-        unsafe { raw_device.create_descriptor_pool(&descriptor_pool_create_info, None) }.unwrap()
-    };
-    device.defer_release(descriptor_pool);
-
-    let descriptor_set = {
-        let descriptor_set_allocate_info = vk::DescriptorSetAllocateInfo::builder()
-            .descriptor_pool(descriptor_pool)
-            .set_layouts(std::slice::from_ref(
-                &pipeline.descriptor_set_layouts[set_index as usize],
-            ));
-
-        unsafe { raw_device.allocate_descriptor_sets(&descriptor_set_allocate_info) }.unwrap()[0]
-    };
-
-    unsafe {
-        let mut dynamic_offsets: Vec<u32> = Vec::new();
-        let descriptor_writes: Vec<vk::WriteDescriptorSet> =
-            bindings
-                .iter()
-                .enumerate()
-                .filter(|(binding_idx, _)| shader_set_info.contains_key(&(*binding_idx as u32)))
-                .map(|(binding_idx, binding)| {
-                    let write = vk::WriteDescriptorSet::builder()
-                        .dst_set(descriptor_set)
-                        .dst_binding(binding_idx as _)
-                        .dst_array_element(0);
-
-                    match binding {
-                        DescriptorSetBinding::Image(image) => write
-                            .descriptor_type(match image.image_layout {
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
-                                    vk::DescriptorType::SAMPLED_IMAGE
-                                }
-                                vk::ImageLayout::GENERAL => vk::DescriptorType::STORAGE_IMAGE,
-                                _ => unimplemented!("{:?}", image.image_layout),
-                            })
-                            .image_info(std::slice::from_ref(image_info.add(*image)))
-                            .build(),
-                        DescriptorSetBinding::ImageArray(images) => {
-                            assert!(!images.is_empty());
-
-                            write
-                                .descriptor_type(match images[0].image_layout {
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
-                                        vk::DescriptorType::SAMPLED_IMAGE
-                                    }
-                                    vk::ImageLayout::GENERAL => vk::DescriptorType::STORAGE_IMAGE,
-                                    _ => unimplemented!("{:?}", images[0].image_layout),
-                                })
-                                .image_info(images.as_slice())
-                                .build()
-                        }
-                        DescriptorSetBinding::Buffer(buffer) => write
-                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                            .buffer_info(std::slice::from_ref(buffer_info.add(*buffer)))
-                            .build(),
-                        DescriptorSetBinding::DynamicBuffer { buffer, offset } => {
-                            dynamic_offsets.push(*offset);
-                            write
-                                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                                .buffer_info(std::slice::from_ref(buffer_info.add(*buffer)))
-                                .build()
-                        }
-                        DescriptorSetBinding::DynamicStorageBuffer { buffer, offset } => {
-                            dynamic_offsets.push(*offset);
-                            write
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
-                                .buffer_info(std::slice::from_ref(buffer_info.add(*buffer)))
-                                .build()
-                        }
-                        DescriptorSetBinding::RayTracingAcceleration(acc) => {
-                            let mut write = write
-                            .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                            .push_next(
-                                accel_info.add(UnsafeCell::new(
-                                    vk::WriteDescriptorSetAccelerationStructureKHR::builder()
-                                        .acceleration_structures(std::slice::from_ref(acc))
-                                        .build(),
-                                )).get().as_mut().unwrap(),
-                            )
-                            .build();
-
-                            // This is only set by the builder for images, buffers, or views; need to set explicitly after
-                            write.descriptor_count = 1;
-                            write
-                        }
-                    }
-                })
-                .collect();
-
-        device.raw.update_descriptor_sets(&descriptor_writes, &[]);
-
-        device.raw.cmd_bind_descriptor_sets(
-            cb.raw,
-            pipeline.pipeline_bind_point,
-            pipeline.pipeline_layout,
-            set_index,
-            &[descriptor_set],
-            dynamic_offsets.as_slice(),
-        );
     }
 }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use kajiya::world_renderer::InstanceHandle;
+use kajiya::InstanceId;
 use kajiya_simple::{Affine3A, EulerRot, Mat2, Quat, Vec2, Vec3, Vec3Swizzles};
 
 use crate::{misc::smoothstep, sequence::Sequence};
@@ -285,13 +285,12 @@ impl SceneElementTransform {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum MeshSource {
     File(PathBuf),
-    Cache(PathBuf),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct SceneElement {
     #[serde(skip)]
-    pub instance: InstanceHandle,
+    pub instance: Option<InstanceId>,
 
     pub source: MeshSource,
     pub transform: SceneElementTransform,

@@ -1,43 +1,49 @@
+use clap::Parser;
 use std::path::PathBuf;
 
-use structopt::StructOpt;
-
-#[derive(Debug, StructOpt)]
-#[structopt(name = "view", about = "Kajiya scene viewer.")]
+#[derive(Debug, Parser)]
+#[command(name = "view", about = "kajiya scene viewer.")]
 pub struct Opt {
-    #[structopt(long, default_value = "1920")]
+    #[arg(long, default_value_t = 1920)]
     pub width: u32,
 
-    #[structopt(long, default_value = "1080")]
+    #[arg(long, default_value_t = 1080)]
     pub height: u32,
 
-    #[structopt(long, default_value = "1.0")]
+    #[arg(long, default_value_t = 1.0)]
     pub temporal_upsampling: f32,
 
-    #[structopt(long)]
+    /// A `.ron` scene to load.
+    #[arg(long)]
     pub scene: Option<PathBuf>,
 
-    #[structopt(long)]
+    /// A `.gltf` / `.glb` mesh to load.
+    #[arg(long)]
     pub mesh: Option<PathBuf>,
 
-    #[structopt(long, default_value = "1.0")]
+    #[arg(long, default_value_t = 1.0)]
     pub mesh_scale: f32,
 
-    #[structopt(long)]
+    #[arg(long)]
     pub no_vsync: bool,
 
-    #[structopt(long)]
+    #[arg(long)]
     pub no_window_decorations: bool,
 
-    #[structopt(long)]
+    #[arg(long)]
     pub fullscreen: bool,
 
-    #[structopt(long)]
+    /// Enables the Vulkan validation layer, when it is installed.
+    #[arg(long)]
     pub graphics_debugging: bool,
 
-    #[structopt(long)]
+    /// Disables hardware ray tracing even when the device supports it.
+    #[arg(long)]
+    pub no_ray_tracing: bool,
+
+    #[arg(long)]
     pub physical_device_index: Option<usize>,
 
-    #[structopt(long)]
+    #[arg(long)]
     pub keymap: Option<PathBuf>,
 }

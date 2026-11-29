@@ -1,64 +1,54 @@
+//! [`SimpleRenderPass`]: compute and ray tracing passes whose set 0 is
+//! filled in builder order.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0).
+//! Shaders are named by entry (`"post::blur::blur_cs"`); kajiya's
+//! `new_compute_rust` and HLSL paths are gone.
+
+use crate::graph::{RgComputePipelineHandle, RgRtPipelineHandle};
+use crate::pass_api::{
+    BindRgRef, IntoRenderPassPipelineBinding, RenderPassApi, RenderPassBinding,
+    RenderPassPipelineBinding,
+};
+use crate::pass_builder::PassBuilder;
+use crate::resource::{GpuSrv, GpuUav, Handle, Ref, Resource};
 use kajiya_backend::{
-    ash::vk,
-    dynamic_constants,
-    vk_sync::AccessType,
-    vulkan::{
-        image::*,
-        ray_tracing::{RayTracingAcceleration, RayTracingPipelineDesc},
-        shader::{ComputePipelineDesc, PipelineShaderDesc, ShaderPipelineStage, ShaderSource},
-    },
+    AccessType, Buffer, ComputePipelineDesc, Image, ImageViewDesc, RayTracingAcceleration,
+    RayTracingPipelineDesc, ShaderSource, dynamic_constants::DynamicConstants,
+    pipeline::DescriptorSet,
 };
 
-use crate::Image;
-
-use super::{
-    BindRgRef, Buffer, GpuSrv, GpuUav, Handle, PassBuilder, Ref, RenderPassApi, RenderPassBinding,
-    Resource, RgComputePipelineHandle, RgRtPipelineHandle,
-};
-
+/// Data a pass copies into the dynamic constants buffer when it runs.
 pub trait ConstBlob {
-    fn push_self(
-        self: Box<Self>,
-        dynamic_constants: &mut dynamic_constants::DynamicConstants,
-    ) -> u32;
+    /// Copies the data and returns its offset in the buffer.
+    fn push_self(self: Box<Self>, dynamic_constants: &mut DynamicConstants) -> u32;
 }
 
-impl<T> ConstBlob for T
-where
-    T: Copy + 'static,
-{
-    fn push_self(
-        self: Box<Self>,
-        dynamic_constants: &mut dynamic_constants::DynamicConstants,
-    ) -> u32 {
-        dynamic_constants.push(self.as_ref())
+impl<T: bytemuck::Pod> ConstBlob for T {
+    fn push_self(self: Box<Self>, dynamic_constants: &mut DynamicConstants) -> u32 {
+        dynamic_constants.push_bytes(bytemuck::bytes_of(self.as_ref()), align_of::<T>())
     }
 }
 
 struct VecBlob<T>(Vec<T>);
 
-impl<T> ConstBlob for VecBlob<T>
-where
-    T: Copy + 'static,
-{
-    fn push_self(
-        self: Box<Self>,
-        dynamic_constants: &mut dynamic_constants::DynamicConstants,
-    ) -> u32 {
+impl<T: bytemuck::Pod> ConstBlob for VecBlob<T> {
+    fn push_self(self: Box<Self>, dynamic_constants: &mut DynamicConstants) -> u32 {
         dynamic_constants.push_from_iter(self.0.into_iter())
     }
 }
 
+/// Bindings and constants of a simple pass, resolved when it runs.
 pub struct SimpleRenderPassState<RgPipelineHandle> {
     pipeline: RgPipelineHandle,
     bindings: Vec<RenderPassBinding>,
     const_blobs: Vec<(usize, Box<dyn ConstBlob>)>,
-    raw_descriptor_sets: Vec<(u32, vk::DescriptorSet)>,
+    raw_descriptor_sets: Vec<(u32, DescriptorSet)>,
 }
 
 impl<RgPipelineHandle> SimpleRenderPassState<RgPipelineHandle>
 where
-    RgPipelineHandle: super::IntoRenderPassPipelineBinding + Copy,
+    RgPipelineHandle: IntoRenderPassPipelineBinding + Copy,
 {
     pub fn new(pipeline: RgPipelineHandle) -> Self {
         Self {
@@ -69,61 +59,55 @@ where
         }
     }
 
-    fn patch_const_blobs(&mut self, api: &mut RenderPassApi) {
+    /// Pushes the constant blocks and patches their binding offsets.
+    fn patch_const_blobs(&mut self, api: &mut RenderPassApi<'_, '_, '_>) {
         let dynamic_constants = api.dynamic_constants();
-
-        let const_blobs = std::mem::take(&mut self.const_blobs);
-        for (binding_idx, blob) in const_blobs {
-            let dynamic_constants_offset = ConstBlob::push_self(blob, dynamic_constants);
+        for (binding_idx, blob) in std::mem::take(&mut self.const_blobs) {
+            let offset = ConstBlob::push_self(blob, dynamic_constants);
             match &mut self.bindings[binding_idx] {
-                RenderPassBinding::DynamicConstants(offset)
-                | RenderPassBinding::DynamicConstantsStorageBuffer(offset) => {
-                    *offset = dynamic_constants_offset;
-                }
-                _ => unreachable!(),
+                RenderPassBinding::DynamicConstants(o)
+                | RenderPassBinding::DynamicConstantsStorageBuffer(o) => *o = offset,
+                _ => unreachable!("constant blobs only patch constant bindings"),
             }
         }
     }
 
-    fn create_pipeline_binding(
-        &mut self,
-    ) -> super::RenderPassPipelineBinding<'_, RgPipelineHandle> {
-        let mut res = self
+    fn create_pipeline_binding(&self) -> RenderPassPipelineBinding<'_, RgPipelineHandle> {
+        let mut binding = self
             .pipeline
             .into_binding()
             .descriptor_set(0, &self.bindings);
-
-        for &(set_idx, binding) in &self.raw_descriptor_sets {
-            res = res.raw_descriptor_set(set_idx, binding);
+        for &(set_idx, set) in &self.raw_descriptor_sets {
+            binding = binding.raw_descriptor_set(set_idx, set);
         }
-
-        res
+        binding
     }
 }
 
+/// A compute or ray tracing pass in one expression:
+///
+/// ```ignore
+/// SimpleRenderPass::new_compute(rg.add_pass("blur"), "post::blur::blur_cs")
+///     .read(&input)
+///     .write(&mut output)
+///     .constants(params)
+///     .dispatch(output.desc().extent);
+/// ```
+///
+/// Each `read`/`write`/`constants` call fills the next binding of set 0.
 pub struct SimpleRenderPass<'rg, RgPipelineHandle> {
     pass: PassBuilder<'rg>,
     state: SimpleRenderPassState<RgPipelineHandle>,
 }
 
 impl<'rg> SimpleRenderPass<'rg, RgComputePipelineHandle> {
-    pub fn new_compute(mut pass: PassBuilder<'rg>, pipeline_path: &str) -> Self {
-        let pipeline = pass.register_compute_pipeline(pipeline_path);
-
-        Self {
-            pass,
-            state: SimpleRenderPassState::new(pipeline),
-        }
+    /// A compute pass running the shader entry `entry`.
+    pub fn new_compute(pass: PassBuilder<'rg>, entry: &str) -> Self {
+        Self::new_compute_with_desc(pass, ComputePipelineDesc::new(entry))
     }
 
-    pub fn new_compute_rust(mut pass: PassBuilder<'rg>, entry_name: &str) -> Self {
-        let pipeline = pass.register_compute_pipeline_with_desc(
-            ComputePipelineDesc::builder()
-                .compute_rust(entry_name)
-                .build()
-                .unwrap(),
-        );
-
+    pub fn new_compute_with_desc(mut pass: PassBuilder<'rg>, desc: ComputePipelineDesc) -> Self {
+        let pipeline = pass.register_compute_pipeline_with_desc(desc);
         Self {
             pass,
             state: SimpleRenderPassState::new(pipeline),
@@ -132,14 +116,10 @@ impl<'rg> SimpleRenderPass<'rg, RgComputePipelineHandle> {
 
     pub fn dispatch(self, extent: [u32; 3]) {
         let mut state = self.state;
-
         self.pass.render(move |api| {
             state.patch_const_blobs(api);
-
-            let pipeline = api.bind_compute_pipeline(state.create_pipeline_binding())?;
-
+            let mut pipeline = api.bind_compute_pipeline(state.create_pipeline_binding())?;
             pipeline.dispatch(extent);
-
             Ok(())
         });
     }
@@ -147,60 +127,27 @@ impl<'rg> SimpleRenderPass<'rg, RgComputePipelineHandle> {
     pub fn dispatch_indirect(mut self, args_buffer: &Handle<Buffer>, args_buffer_offset: u64) {
         let args_buffer_ref = self.pass.read(args_buffer, AccessType::IndirectBuffer);
         let mut state = self.state;
-
         self.pass.render(move |api| {
             state.patch_const_blobs(api);
-
-            let pipeline = api.bind_compute_pipeline(state.create_pipeline_binding())?;
-
+            let mut pipeline = api.bind_compute_pipeline(state.create_pipeline_binding())?;
             pipeline.dispatch_indirect(args_buffer_ref, args_buffer_offset);
-
             Ok(())
         });
     }
 }
 
 impl<'rg> SimpleRenderPass<'rg, RgRtPipelineHandle> {
+    /// A ray tracing pass; the TLAS is bound to set 3 by [`Self::trace_rays`].
     pub fn new_rt(
         mut pass: PassBuilder<'rg>,
-        rgen: ShaderSource,
+        rgen: impl Into<ShaderSource>,
         miss: impl IntoIterator<Item = ShaderSource>,
         hit: impl IntoIterator<Item = ShaderSource>,
     ) -> Self {
-        let miss = miss.into_iter();
-        let hit = hit.into_iter();
-
-        let mut shaders = Vec::with_capacity(1 + miss.size_hint().0 + hit.size_hint().0);
-
-        shaders.push(
-            PipelineShaderDesc::builder(ShaderPipelineStage::RayGen)
-                .source(rgen)
-                .build()
-                .unwrap(),
-        );
-        for source in miss {
-            shaders.push(
-                PipelineShaderDesc::builder(ShaderPipelineStage::RayMiss)
-                    .source(source)
-                    .build()
-                    .unwrap(),
-            );
-        }
-
-        for source in hit {
-            shaders.push(
-                PipelineShaderDesc::builder(ShaderPipelineStage::RayClosestHit)
-                    .source(source)
-                    .build()
-                    .unwrap(),
-            );
-        }
-
         let pipeline = pass.register_ray_tracing_pipeline(
-            &shaders,
-            RayTracingPipelineDesc::default().max_pipeline_ray_recursion_depth(1),
+            RayTracingPipelineDesc::new([rgen.into()], miss, hit)
+                .max_pipeline_ray_recursion_depth(1),
         );
-
         Self {
             pass,
             state: SimpleRenderPassState::new(pipeline),
@@ -208,20 +155,19 @@ impl<'rg> SimpleRenderPass<'rg, RgRtPipelineHandle> {
     }
 
     pub fn trace_rays(mut self, tlas: &Handle<RayTracingAcceleration>, extent: [u32; 3]) {
-        let tlas_ref = self.pass.read(tlas, AccessType::AnyShaderReadOther);
+        let tlas_ref = self
+            .pass
+            .read(tlas, AccessType::RayTracingShaderReadAccelerationStructure);
         let mut state = self.state;
-
         self.pass.render(move |api| {
             state.patch_const_blobs(api);
-
-            let pipeline = api.bind_ray_tracing_pipeline(
+            let tlas_binding = [tlas_ref.bind()];
+            let mut pipeline = api.bind_ray_tracing_pipeline(
                 state
                     .create_pipeline_binding()
-                    .descriptor_set(3, &[tlas_ref.bind()]),
+                    .descriptor_set(3, &tlas_binding),
             )?;
-
             pipeline.trace_rays(extent);
-
             Ok(())
         });
     }
@@ -233,26 +179,26 @@ impl<'rg> SimpleRenderPass<'rg, RgRtPipelineHandle> {
         args_buffer_offset: u64,
     ) {
         let args_buffer_ref = self.pass.read(args_buffer, AccessType::IndirectBuffer);
-        let tlas_ref = self.pass.read(tlas, AccessType::AnyShaderReadOther);
+        let tlas_ref = self
+            .pass
+            .read(tlas, AccessType::RayTracingShaderReadAccelerationStructure);
         let mut state = self.state;
-
         self.pass.render(move |api| {
             state.patch_const_blobs(api);
-
-            let pipeline = api.bind_ray_tracing_pipeline(
+            let tlas_binding = [tlas_ref.bind()];
+            let mut pipeline = api.bind_ray_tracing_pipeline(
                 state
                     .create_pipeline_binding()
-                    .descriptor_set(3, &[tlas_ref.bind()]),
+                    .descriptor_set(3, &tlas_binding),
             )?;
-
             pipeline.trace_rays_indirect(args_buffer_ref, args_buffer_offset);
-
             Ok(())
         });
     }
 }
 
 impl<'rg, RgPipelineHandle> SimpleRenderPass<'rg, RgPipelineHandle> {
+    /// Binds a sampled image or a storage buffer for reading.
     pub fn read<Res>(mut self, handle: &Handle<Res>) -> Self
     where
         Res: Resource + 'static,
@@ -262,15 +208,13 @@ impl<'rg, RgPipelineHandle> SimpleRenderPass<'rg, RgPipelineHandle> {
             handle,
             AccessType::AnyShaderReadSampledImageOrUniformTexelBuffer,
         );
-
         self.state.bindings.push(BindRgRef::bind(&handle_ref));
-
         self
     }
 
+    /// Binds an array of sampled images.
     pub fn read_array(mut self, handles: &[Handle<Image>]) -> Self {
-        assert!(!handles.is_empty());
-
+        assert!(!handles.is_empty(), "image arrays cannot be empty");
         let handle_refs = handles
             .iter()
             .map(|handle| {
@@ -280,112 +224,87 @@ impl<'rg, RgPipelineHandle> SimpleRenderPass<'rg, RgPipelineHandle> {
                 )
             })
             .collect::<Vec<_>>();
-
         self.state.bindings.push(BindRgRef::bind(&handle_refs));
-
         self
     }
 
-    pub fn read_view(mut self, handle: &Handle<Image>, view_desc: ImageViewDescBuilder) -> Self {
+    /// Binds a view (mip range, layers, format) of a sampled image. For
+    /// depth-stencil formats the default view reads depth.
+    pub fn read_view(mut self, handle: &Handle<Image>, view_desc: ImageViewDesc) -> Self {
         let handle_ref = self.pass.read(
             handle,
             AccessType::AnyShaderReadSampledImageOrUniformTexelBuffer,
         );
-
         self.state.bindings.push(handle_ref.bind_view(view_desc));
-
         self
     }
 
-    pub fn read_aspect(
-        mut self,
-        handle: &Handle<Image>,
-        aspect_mask: vk::ImageAspectFlags,
-    ) -> Self {
-        let handle_ref = self.pass.read(
-            handle,
-            AccessType::AnyShaderReadSampledImageOrUniformTexelBuffer,
-        );
-
-        self.state
-            .bindings
-            .push(handle_ref.bind_view(ImageViewDescBuilder::default().aspect_mask(aspect_mask)));
-
-        self
-    }
-
+    /// Binds a storage image or buffer for writing.
     pub fn write<Res>(mut self, handle: &mut Handle<Res>) -> Self
     where
         Res: Resource + 'static,
         Ref<Res, GpuUav>: BindRgRef,
     {
         let handle_ref = self.pass.write(handle, AccessType::AnyShaderWrite);
-
         self.state.bindings.push(BindRgRef::bind(&handle_ref));
-
         self
     }
 
+    /// Like [`Self::write`], without a barrier against an earlier write of
+    /// the same kind.
     pub fn write_no_sync<Res>(mut self, handle: &mut Handle<Res>) -> Self
     where
         Res: Resource + 'static,
         Ref<Res, GpuUav>: BindRgRef,
     {
         let handle_ref = self.pass.write_no_sync(handle, AccessType::AnyShaderWrite);
-
         self.state.bindings.push(BindRgRef::bind(&handle_ref));
-
         self
     }
 
-    pub fn write_view(
-        mut self,
-        handle: &mut Handle<Image>,
-        view_desc: ImageViewDescBuilder,
-    ) -> Self {
+    pub fn write_view(mut self, handle: &mut Handle<Image>, view_desc: ImageViewDesc) -> Self {
         let handle_ref = self.pass.write(handle, AccessType::AnyShaderWrite);
-
         self.state.bindings.push(handle_ref.bind_view(view_desc));
-
         self
     }
 
+    /// Binds a uniform block, copied into the dynamic constants buffer when
+    /// the pass runs.
     pub fn constants<T: ConstBlob + 'static>(mut self, consts: T) -> Self {
         let binding_idx = self.state.bindings.len();
-
         self.state
             .bindings
             .push(RenderPassBinding::DynamicConstants(0));
         self.state.const_blobs.push((binding_idx, Box::new(consts)));
-
         self
     }
 
+    /// Binds a block as a dynamic storage buffer.
     pub fn dynamic_storage_buffer<T: ConstBlob + 'static>(mut self, consts: T) -> Self {
         let binding_idx = self.state.bindings.len();
-
         self.state
             .bindings
             .push(RenderPassBinding::DynamicConstantsStorageBuffer(0));
         self.state.const_blobs.push((binding_idx, Box::new(consts)));
-
         self
     }
 
-    pub fn dynamic_storage_buffer_vec<T: Copy + 'static>(mut self, consts: Vec<T>) -> Self {
+    /// Binds an array of items as a dynamic storage buffer.
+    pub fn dynamic_storage_buffer_vec<T: bytemuck::Pod>(mut self, consts: Vec<T>) -> Self {
         let binding_idx = self.state.bindings.len();
-
         self.state
             .bindings
             .push(RenderPassBinding::DynamicConstantsStorageBuffer(0));
         self.state
             .const_blobs
             .push((binding_idx, Box::new(VecBlob(consts))));
-
         self
     }
 
-    pub fn raw_descriptor_set(mut self, set_idx: u32, set: vk::DescriptorSet) -> Self {
+    /// Binds a long-lived descriptor set (e.g. bindless set 1). Its layout
+    /// must be declared in
+    /// [`super::RenderGraph::predefined_descriptor_set_layouts`].
+    pub fn raw_descriptor_set(mut self, set_idx: u32, set: DescriptorSet) -> Self {
         self.state.raw_descriptor_sets.push((set_idx, set));
         self
     }
@@ -405,6 +324,7 @@ impl<'rg, RgPipelineHandle> SimpleRenderPass<'rg, RgPipelineHandle> {
     }
 }
 
+/// Renderer types that bind several resources at once.
 pub trait BindToSimpleRenderPass<'rg, RgPipelineHandle> {
     fn bind(
         &self,

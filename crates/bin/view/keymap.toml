@@ -1,24 +1,27 @@
+# Key names are winit's physical key codes:
+# https://docs.rs/winit/0.30/winit/keyboard/enum.KeyCode.html
+
 [movement]
-forward = "W"
-backward = "S"
-left = "A"
-right = "D"
-up = "Q"
-down = "E"
-boost = "LShift"
-slow = "LControl"
+forward = "KeyW"
+backward = "KeyS"
+left = "KeyA"
+right = "KeyD"
+up = "KeyQ"
+down = "KeyE"
+boost = "ShiftLeft"
+slow = "ControlLeft"
 
 [ui]
 toggle = "Tab"
 
 [sequencer]
-add_keyframe = "K"
-play = "P"
+add_keyframe = "KeyK"
+play = "KeyP"
 
 [rendering]
 switch_to_reference_path_tracing = "Space"
-reset_path_tracer = "Back"
-light_enable_emissive = "L"
+reset_path_tracer = "Backspace"
+light_enable_emissive = "KeyL"
 
 [misc]
-print_camera_transform = "C"
+print_camera_transform = "KeyC"

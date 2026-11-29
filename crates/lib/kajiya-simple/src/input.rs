@@ -1,50 +1,61 @@
-#![allow(dead_code)]
+//! Keyboard and mouse state accumulated from window events, and a small
+//! key-to-axis mapper for camera movement.
 
 use glam::Vec2;
 use std::collections::HashMap;
-pub use winit::event::{ElementState, KeyboardInput, VirtualKeyCode};
-use winit::{
-    dpi::PhysicalPosition,
-    event::{Event, WindowEvent},
-};
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
 
-#[derive(Clone)]
+/// An input event of the last frame.
+#[derive(Clone, Debug)]
+pub enum InputEvent {
+    Window(WindowEvent),
+    Device(DeviceEvent),
+}
+
+#[derive(Clone, Debug)]
 pub struct KeyState {
+    /// Frames the key has been held for; 1 on the frame it was pressed.
     pub ticks: u32,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct KeyboardState {
-    keys_down: HashMap<VirtualKeyCode, KeyState>,
+    keys_down: HashMap<KeyCode, KeyState>,
 }
 
 impl KeyboardState {
-    pub fn is_down(&self, key: VirtualKeyCode) -> bool {
+    pub fn is_down(&self, key: KeyCode) -> bool {
         self.get_down(key).is_some()
     }
 
-    pub fn was_just_pressed(&self, key: VirtualKeyCode) -> bool {
-        self.get_down(key).map(|s| s.ticks == 1).unwrap_or_default()
+    pub fn was_just_pressed(&self, key: KeyCode) -> bool {
+        self.get_down(key).is_some_and(|s| s.ticks == 1)
     }
 
-    pub fn get_down(&self, key: VirtualKeyCode) -> Option<&KeyState> {
+    pub fn get_down(&self, key: KeyCode) -> Option<&KeyState> {
         self.keys_down.get(&key)
     }
 
-    pub fn update(&mut self, events: &[Event<'_, ()>]) {
+    /// Applies the events of a frame. Call once per frame.
+    pub fn update(&mut self, events: &[InputEvent]) {
         for event in events {
-            if let Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { input, .. },
-                ..
-            } = event
-            {
-                if let Some(vk) = input.virtual_keycode {
-                    if input.state == ElementState::Pressed {
-                        self.keys_down.entry(vk).or_insert(KeyState { ticks: 0 });
-                    } else {
-                        self.keys_down.remove(&vk);
+            match event {
+                InputEvent::Window(WindowEvent::KeyboardInput { event, .. }) => {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if event.state == ElementState::Pressed {
+                            self.keys_down.entry(code).or_insert(KeyState { ticks: 0 });
+                        } else {
+                            self.keys_down.remove(&code);
+                        }
                     }
                 }
+                InputEvent::Window(WindowEvent::Focused(false)) => {
+                    // Releases are not delivered to an unfocused window.
+                    self.keys_down.clear();
+                }
+                _ => {}
             }
         }
 
@@ -54,9 +65,17 @@ impl KeyboardState {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Mouse buttons as bits of [`MouseState`]'s masks.
+pub mod mouse_button {
+    pub const LEFT: u32 = 1 << 0;
+    pub const MIDDLE: u32 = 1 << 1;
+    pub const RIGHT: u32 = 1 << 2;
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct MouseState {
     pub physical_position: PhysicalPosition<f64>,
+    /// Raw motion of the last frame, in device units.
     pub delta: Vec2,
     pub buttons_held: u32,
     pub buttons_pressed: u32,
@@ -76,39 +95,38 @@ impl Default for MouseState {
 }
 
 impl MouseState {
-    pub fn update(&mut self, events: &[Event<'_, ()>]) {
+    /// Applies the events of a frame. Call once per frame.
+    pub fn update(&mut self, events: &[InputEvent]) {
         self.buttons_pressed = 0;
         self.buttons_released = 0;
         self.delta = Vec2::ZERO;
 
         for event in events {
             match event {
-                Event::WindowEvent { event, .. } => match event {
-                    WindowEvent::CursorMoved { position, .. } => {
-                        self.physical_position = *position;
-                    }
-                    WindowEvent::MouseInput { state, button, .. } => {
-                        let button_id = match button {
-                            winit::event::MouseButton::Left => 0,
-                            winit::event::MouseButton::Middle => 1,
-                            winit::event::MouseButton::Right => 2,
-                            _ => 0,
-                        };
+                InputEvent::Window(WindowEvent::CursorMoved { position, .. }) => {
+                    self.physical_position = *position;
+                }
+                InputEvent::Window(WindowEvent::MouseInput { state, button, .. }) => {
+                    let bit = match button {
+                        MouseButton::Left => mouse_button::LEFT,
+                        MouseButton::Middle => mouse_button::MIDDLE,
+                        MouseButton::Right => mouse_button::RIGHT,
+                        _ => continue,
+                    };
 
-                        if let ElementState::Pressed = state {
-                            self.buttons_held |= 1 << button_id;
-                            self.buttons_pressed |= 1 << button_id;
-                        } else {
-                            self.buttons_held &= !(1 << button_id);
-                            self.buttons_released |= 1 << button_id;
-                        }
+                    if let ElementState::Pressed = state {
+                        self.buttons_held |= bit;
+                        self.buttons_pressed |= bit;
+                    } else {
+                        self.buttons_held &= !bit;
+                        self.buttons_released |= bit;
                     }
-                    _ => (),
-                },
-                Event::DeviceEvent {
-                    device_id: _,
-                    event: winit::event::DeviceEvent::MouseMotion { delta },
-                } => {
+                }
+                InputEvent::Window(WindowEvent::Focused(false)) => {
+                    self.buttons_released |= self.buttons_held;
+                    self.buttons_held = 0;
+                }
+                InputEvent::Device(DeviceEvent::MouseMotion { delta }) => {
                     self.delta.x += delta.0 as f32;
                     self.delta.y += delta.1 as f32;
                 }
@@ -120,6 +138,7 @@ impl MouseState {
 
 pub type InputAxis = &'static str;
 
+/// Binds a key to an input axis.
 pub struct KeyMap {
     axis: InputAxis,
     multiplier: f32,
@@ -135,6 +154,7 @@ impl KeyMap {
         }
     }
 
+    /// Seconds to ramp from 0 to full activation.
     pub fn activation_time(mut self, value: f32) -> Self {
         self.activation_time = value;
         self
@@ -146,24 +166,18 @@ struct KeyMapState {
     activation: f32,
 }
 
+/// Maps held keys to smoothly ramping axis values in `[-1, 1]`.
+#[derive(Default)]
 pub struct KeyboardMap {
-    bindings: Vec<(VirtualKeyCode, KeyMapState)>,
-}
-
-impl Default for KeyboardMap {
-    fn default() -> Self {
-        Self::new()
-    }
+    bindings: Vec<(KeyCode, KeyMapState)>,
 }
 
 impl KeyboardMap {
     pub fn new() -> Self {
-        Self {
-            bindings: Default::default(),
-        }
+        Self::default()
     }
 
-    pub fn bind(mut self, key: VirtualKeyCode, map: KeyMap) -> Self {
+    pub fn bind(mut self, key: KeyCode, map: KeyMap) -> Self {
         self.bindings.push((
             key,
             KeyMapState {
@@ -177,17 +191,14 @@ impl KeyboardMap {
     pub fn map(&mut self, keyboard: &KeyboardState, dt: f32) -> HashMap<InputAxis, f32> {
         let mut result: HashMap<InputAxis, f32> = HashMap::new();
 
-        for (vk, s) in &mut self.bindings {
-            #[allow(clippy::collapsible_else_if)]
+        for (key, s) in &mut self.bindings {
             if s.map.activation_time > 1e-10 {
-                let change = if keyboard.is_down(*vk) { dt } else { -dt };
+                let change = if keyboard.is_down(*key) { dt } else { -dt };
                 s.activation = (s.activation + change / s.map.activation_time).clamp(0.0, 1.0);
+            } else if keyboard.is_down(*key) {
+                s.activation = 1.0;
             } else {
-                if keyboard.is_down(*vk) {
-                    s.activation = 1.0;
-                } else {
-                    s.activation = 0.0;
-                }
+                s.activation = 0.0;
             }
 
             *result.entry(s.map.axis).or_default() += s.activation.powi(2) * s.map.multiplier;

@@ -1,1009 +1,645 @@
-use crate::{
-    bindless_descriptor_set::{
-        create_bindless_descriptor_set, BINDLESS_DESCRIPTOR_SET_LAYOUT,
-        BINDLESS_TEXURES_BINDING_INDEX,
-    },
-    buffer_builder::BufferBuilder,
-    frame_desc::WorldFrameDesc,
-    image_lut::{ComputeImageLut, ImageLut},
-    renderers::{
-        ibl::IblRenderer, ircache::IrcacheRenderer, lighting::LightingRenderer,
-        post::PostProcessRenderer, raster_meshes::*, rtdgi::RtdgiRenderer, rtr::*,
-        shadow_denoise::ShadowDenoiseRenderer, ssgi::*, taa::TaaRenderer,
-    },
-};
-use glam::{Affine3A, Vec2, Vec3};
-use kajiya_asset::mesh::{AssetRef, GpuImage, MeshMaterialFlags, PackedTriMesh, PackedVertex};
-use kajiya_backend::{
-    ash::vk::{self, ImageView},
-    dynamic_constants::DynamicConstants,
-    vk_sync::{self, AccessType},
-    vulkan::{self, device, image::*, ray_tracing::*, shader::*, RenderBackend},
-    BackendError,
-};
-use kajiya_rg::{self as rg};
-#[allow(unused_imports)]
-use log::{debug, error, info, trace, warn};
-use parking_lot::Mutex;
-use rg::renderer::FrameConstantsLayout;
-use rust_shaders_shared::{
-    camera::CameraMatrices,
-    frame_constants::{FrameConstants, IrcacheCascadeConstants, IRCACHE_CASCADE_COUNT},
-    render_overrides::RenderOverrides,
-    view_constants::ViewConstants,
-};
-use std::{collections::HashMap, mem::size_of, sync::Arc};
-use vulkan::buffer::{Buffer, BufferDesc};
+//! [`WorldRenderer`]: owns the GPU scene and the state of every pass
+//! family, and records one frame into a render graph.
+//!
+//! Derived from kajiya's `world_renderer.rs`, `world_render_passes.rs` and
+//! `default_world_renderer.rs` (Embark Studios, MIT OR Apache-2.0).
 
+use crate::assets::{BLUE_NOISE_256_LDR_RGBA_0, BLUE_NOISE_EXTENT};
+use crate::error::RendererError;
+use crate::frame::{DynamicExposureState, ExposureState, WorldFrameDesc, supersample_offsets};
+use crate::passes::lighting::{LightGbufferInputs, LightGbufferOptions, light_gbuffer};
+use crate::passes::lut::{BezoldBruckeLutComputer, BrdfFgLutComputer, ImageLut};
+use crate::passes::post::{PostParams, PostProcessRenderer};
+use crate::passes::raster::{
+    DEPTH_FORMAT, GBUFFER_FORMAT, GEOMETRIC_NORMAL_FORMAT, VELOCITY_FORMAT,
+};
+use crate::passes::rt::ircache::{IrcacheRenderState, IrcacheRenderer};
+use crate::passes::rt::lighting::LightingRenderer;
+use crate::passes::rt::rtdgi::RtdgiRenderer;
+use crate::passes::rt::rtr::RtrRenderer;
+use crate::passes::rt::shadow_denoise::ShadowDenoiseRenderer;
+use crate::passes::rt::{self, RAY_TRACED_PASSES_AVAILABLE};
+use crate::passes::{
+    GbufferDepth, ibl::IblRenderer, motion_blur::motion_blur, raster::raster_meshes,
+    reprojection::calculate_reprojection_map, sky, ssgi::SsgiRenderer, taa::TaaRenderer,
+    temporal_image,
+};
+use crate::scene::{
+    AddMeshOptions, BindlessImageHandle, DEFAULT_VERTEX_BUFFER_CAPACITY, GpuScene,
+    InstanceDynamicParameters, InstanceId, MeshData, MeshId, TextureData,
+};
+use crate::settings::{RenderMode, RendererSettings, ShadingMode};
+use crate::shared::camera::CameraMatrices;
+use crate::shared::constants::{IRCACHE_CASCADE_COUNT, bindless};
+use crate::shared::frame_constants::{FrameConstants, IrcacheCascadeConstants};
+use crate::shared::view_constants::ViewConstants;
+use glam::{Affine3A, Vec2};
+use kajiya_backend::{
+    Device, Format, Image, ImageDesc, ImageUsage, dynamic_constants::DynamicConstants,
+};
+use kajiya_rg::{FrameConstantsLayout, Handle, TemporalRenderGraph, imageops};
+use std::sync::Arc;
+
+/// Jitter the camera for temporal anti-aliasing.
 const USE_TAA_JITTER: bool = true;
 
-#[cfg(feature = "dlss")]
-use crate::renderers::dlss::DlssRenderer;
+/// Frame time assumed by the exposure adaptation until a frame reports one.
+const DEFAULT_DELTA_TIME: f32 = 1.0 / 60.0;
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct GpuMesh {
-    vertex_core_offset: u32,
-    vertex_uv_offset: u32,
-    vertex_mat_offset: u32,
-    vertex_aux_offset: u32,
-    vertex_tangent_offset: u32,
-
-    mat_data_offset: u32,
-    index_offset: u32,
+/// Options fixed when the renderer is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldRendererOptions {
+    /// Use hardware ray tracing when the device supports it (BLAS per mesh,
+    /// TLAS rebuilt every frame). `false` forces the non-ray-traced path
+    /// and creates no acceleration structures.
+    pub allow_ray_tracing: bool,
+    /// Bytes reserved for the packed meshes.
+    pub vertex_buffer_capacity: usize,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
-pub struct MeshHandle(pub usize);
-
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
-pub struct InstanceHandle(pub usize);
-
-impl InstanceHandle {
-    pub const INVALID: InstanceHandle = InstanceHandle(!0);
-
-    pub fn is_valid(&self) -> bool {
-        *self != Self::INVALID
-    }
-}
-
-impl Default for InstanceHandle {
-    fn default() -> Self {
-        Self::INVALID
-    }
-}
-
-const MAX_GPU_MESHES: usize = 1024;
-const VERTEX_BUFFER_CAPACITY: usize = 1024 * 1024 * 1024;
-const TLAS_PREALLOCATE_BYTES: usize = 1024 * 1024 * 32;
-
-#[derive(Clone, Copy)]
-pub struct InstanceDynamicParameters {
-    pub emissive_multiplier: f32,
-}
-
-impl Default for InstanceDynamicParameters {
+impl Default for WorldRendererOptions {
     fn default() -> Self {
         Self {
-            emissive_multiplier: 1.0,
+            allow_ray_tracing: true,
+            vertex_buffer_capacity: DEFAULT_VERTEX_BUFFER_CAPACITY,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct MeshInstance {
-    pub transform: Affine3A,
-    pub prev_transform: Affine3A,
-    pub mesh: MeshHandle,
-    pub dynamic_parameters: InstanceDynamicParameters,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RenderDebugMode {
-    None,
-    WorldRadianceCache,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct TriangleLight {
-    pub verts: [[f32; 3]; 3],
-    pub radiance: [f32; 3],
-}
-
-impl TriangleLight {
-    pub fn transform(
-        self,
-        translation: Vec3,
-        rotation: impl core::ops::Mul<Vec3, Output = Vec3> + Copy,
-    ) -> Self {
-        Self {
-            verts: [
-                (rotation * Vec3::from(self.verts[0]) + translation).into(),
-                (rotation * Vec3::from(self.verts[1]) + translation).into(),
-                (rotation * Vec3::from(self.verts[2]) + translation).into(),
-            ],
-            radiance: self.radiance,
-        }
-    }
-
-    pub fn scale_radiance(self, scale: Vec3) -> Self {
-        Self {
-            verts: self.verts,
-            radiance: (Vec3::from(self.radiance) * scale).into(),
-        }
-    }
-}
-
-pub struct MeshLightSet {
-    pub lights: Vec<TriangleLight>,
-}
-
+/// The world renderer. See the module docs for the frame flow.
 pub struct WorldRenderer {
-    device: Arc<device::Device>,
-
-    pub(super) raster_simple_render_pass: Arc<RenderPass>,
-    pub(super) bindless_descriptor_set: vk::DescriptorSet,
-    pub(super) meshes: Vec<UploadedTriMesh>,
-
-    pub(super) mesh_lights: Vec<MeshLightSet>,
-
-    // ----
-    // SoA
-    pub(super) instances: Vec<MeshInstance>,
-    pub(super) instance_handles: Vec<InstanceHandle>,
-    // ----
-
-    // The `usize` indexes into `instances` and `instance_handles`
-    pub(super) instance_handle_to_index: HashMap<InstanceHandle, usize>,
-
-    pub(super) vertex_buffer: Mutex<Arc<Buffer>>,
-    vertex_buffer_written: u64,
-
-    mesh_buffer: Mutex<Arc<Buffer>>,
-
-    mesh_blas: Vec<Arc<RayTracingAcceleration>>,
-    tlas: Option<Arc<RayTracingAcceleration>>,
-    accel_scratch: RayTracingAccelerationScratchBuffer,
-
-    bindless_images: Vec<Arc<Image>>,
-    next_bindless_image_id: usize,
-    next_instance_handle: usize,
-    bindless_texture_sizes: Buffer,
-
+    device: Arc<Device>,
+    settings: RendererSettings,
+    scene: GpuScene,
     image_luts: Vec<ImageLut>,
+
+    render_extent: [u32; 2],
+    temporal_upscale_extent: [u32; 2],
     frame_idx: u32,
     prev_camera_matrices: Option<CameraMatrices>,
-    pub(crate) temporal_upscale_extent: [u32; 2],
-
     supersample_offsets: Vec<Vec2>,
+    delta_time_seconds: f32,
 
-    pub rg_debug_hook: Option<rg::GraphDebugHook>,
-    pub render_mode: RenderMode,
-    pub reset_reference_accumulation: bool,
+    post: PostProcessRenderer,
+    ssgi: SsgiRenderer,
+    taa: TaaRenderer,
+    ibl: IblRenderer,
+    ircache: IrcacheRenderer,
+    shadow_denoise: ShadowDenoiseRenderer,
+    rtdgi: RtdgiRenderer,
+    rtr: RtrRenderer,
+    lighting: LightingRenderer,
 
-    pub post: PostProcessRenderer,
-    pub ssgi: SsgiRenderer,
-    pub rtr: RtrRenderer,
-    pub lighting: LightingRenderer,
-    pub ircache: IrcacheRenderer,
-    pub rtdgi: RtdgiRenderer,
-    pub taa: TaaRenderer,
-    pub shadow_denoise: ShadowDenoiseRenderer,
-    pub ibl: IblRenderer,
-
-    #[cfg(feature = "dlss")]
-    pub dlss: DlssRenderer,
-    #[cfg(feature = "dlss")]
-    pub use_dlss: bool,
-
-    pub debug_mode: RenderDebugMode,
-    pub debug_shading_mode: usize,
-    pub debug_show_wrc: bool,
-    pub ev_shift: f32,
-    pub dynamic_exposure: DynamicExposureState,
-    pub contrast: f32,
-
-    pub sun_size_multiplier: f32,
-    pub sun_color_multiplier: Vec3,
-    pub sky_ambient: Vec3,
-
-    pub render_overrides: RenderOverrides,
-
-    // One for each render mode
-    pub(crate) exposure_state: [ExposureState; 2],
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct HistogramClipping {
-    pub low: f32,
-    pub high: f32,
-}
-
-#[derive(Default)]
-pub struct DynamicExposureState {
-    pub enabled: bool,
-    pub speed_log2: f32,
-    pub histogram_clipping: HistogramClipping,
-
-    ev_fast: f32,
-    ev_slow: f32,
-}
-
-const DYNAMIC_EXPOSURE_BIAS: f32 = -2.0;
-
-impl DynamicExposureState {
-    pub fn ev_smoothed(&self) -> f32 {
-        if self.enabled {
-            (self.ev_slow + self.ev_fast) * 0.5 + DYNAMIC_EXPOSURE_BIAS
-        } else {
-            0.0
-        }
-    }
-
-    pub fn update(&mut self, ev: f32, dt: f32) {
-        if !self.enabled {
-            return;
-        }
-
-        let ev = ev.clamp(-16.0, 16.0);
-
-        let dt = dt * self.speed_log2.exp2();
-
-        let t_fast = 1.0 - (-1.0 * dt).exp();
-        self.ev_fast = (ev - self.ev_fast) * t_fast + self.ev_fast;
-
-        let t_slow = 1.0 - (-0.25 * dt).exp();
-        self.ev_slow = (ev - self.ev_slow) * t_slow + self.ev_slow;
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct ExposureState {
-    /// A value to multiply all lighting by in order to apply exposure compensation
-    /// early in the pipeline, such that lighting values fit in small texture formats.
-    pub pre_mult: f32,
-
-    /// The remaining multiplier to apply in post.
-    pub post_mult: f32,
-
-    // The pre-multiplier in the previous frame.
-    pub pre_mult_prev: f32,
-
-    // `pre_mult / pre_mult_prev`
-    pub pre_mult_delta: f32,
-}
-
-impl Default for ExposureState {
-    fn default() -> Self {
-        Self {
-            pre_mult: 1.0,
-            post_mult: 1.0,
-            pre_mult_prev: 1.0,
-            pre_mult_delta: 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RenderMode {
-    Standard = 0,
-    Reference = 1,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct BindlessImageHandle(pub u32);
-
-fn load_gpu_image_asset(
-    device: Arc<kajiya_backend::Device>,
-    asset: AssetRef<GpuImage::Flat>,
-) -> Arc<Image> {
-    let asset = crate::mmap::mmapped_asset::<GpuImage::Flat, _>(&format!(
-        "/cache/{:8.8x}.image",
-        asset.identity()
-    ))
-    .unwrap();
-
-    let desc = ImageDesc::new_2d(asset.format, [asset.extent[0], asset.extent[1]])
-        .usage(vk::ImageUsageFlags::SAMPLED)
-        .mip_levels(asset.mips.len() as _);
-
-    let initial_data = asset
-        .mips
-        .iter()
-        .enumerate()
-        .map(|(mip_level, mip)| ImageSubResourceData {
-            data: mip.as_slice(),
-            row_pitch: ((desc.extent[0] as usize) >> mip_level).max(1) * 4,
-            slice_pitch: 0,
-        })
-        .collect::<Vec<_>>();
-
-    Arc::new(device.create_image(desc, initial_data).unwrap())
-}
-
-#[derive(Default)]
-pub struct AddMeshOptions {
-    pub use_lights: bool,
-}
-
-impl AddMeshOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn use_lights(mut self, v: bool) -> Self {
-        self.use_lights = v;
-        self
-    }
+    dynamic_exposure: DynamicExposureState,
+    /// One per render mode.
+    exposure_state: [ExposureState; 2],
+    reset_reference_accumulation: bool,
 }
 
 impl WorldRenderer {
-    pub(crate) fn new_empty(
-        // Internal render resolution, before any upsampling
-        #[allow(unused_variables)] render_extent: [u32; 2],
+    /// A renderer drawing at `render_extent` and temporally upscaling to
+    /// `temporal_upscale_extent`, with the default options.
+    pub fn new(
+        render_extent: [u32; 2],
         temporal_upscale_extent: [u32; 2],
-        backend: &RenderBackend,
-    ) -> Result<Self, BackendError> {
-        let raster_simple_render_pass = create_render_pass(
-            &backend.device,
-            RenderPassDesc {
-                color_attachments: &[
-                    // view-space geometry normal; * 2 - 1 to decode
-                    RenderPassAttachmentDesc::new(vk::Format::A2R10G10B10_UNORM_PACK32)
-                        .garbage_input(),
-                    // gbuffer
-                    RenderPassAttachmentDesc::new(vk::Format::R32G32B32A32_SFLOAT).garbage_input(),
-                    // velocity
-                    RenderPassAttachmentDesc::new(vk::Format::R16G16B16A16_SFLOAT).garbage_input(),
-                ],
-                depth_attachment: Some(RenderPassAttachmentDesc::new(vk::Format::D32_SFLOAT)),
-            },
+        device: &Arc<Device>,
+    ) -> Result<Self, RendererError> {
+        Self::new_with_options(
+            render_extent,
+            temporal_upscale_extent,
+            device,
+            WorldRendererOptions::default(),
+        )
+    }
+
+    pub fn new_with_options(
+        render_extent: [u32; 2],
+        temporal_upscale_extent: [u32; 2],
+        device: &Arc<Device>,
+        options: WorldRendererOptions,
+    ) -> Result<Self, RendererError> {
+        let ray_tracing = options.allow_ray_tracing && device.ray_tracing_enabled();
+        let mut scene = GpuScene::new(device, options.vertex_buffer_capacity, ray_tracing)?;
+
+        // The fixed bindless slots, in the order of
+        // `crate::shared::constants::bindless`.
+        let mut image_luts = Vec::new();
+        let brdf_fg = ImageLut::new(device, Box::new(BrdfFgLutComputer))?;
+        let handle = scene.add_image(brdf_fg.backing_image())?;
+        debug_assert_eq!(handle, BindlessImageHandle(bindless::LUT_BRDF_FG));
+        image_luts.push(brdf_fg);
+
+        let handle = scene.add_texture(&TextureData::rgba8(
+            BLUE_NOISE_EXTENT,
+            Format::R8G8B8A8Unorm,
+            BLUE_NOISE_256_LDR_RGBA_0.to_vec(),
+        ))?;
+        debug_assert_eq!(
+            handle,
+            BindlessImageHandle(bindless::LUT_BLUE_NOISE_256_LDR_RGBA_0)
         );
 
-        let mesh_buffer = backend.device.create_buffer(
-            BufferDesc::new_cpu_to_gpu(
-                MAX_GPU_MESHES * size_of::<GpuMesh>(),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-            ),
-            "mesh buffer",
-            None,
-        )?;
+        let bezold_brucke = ImageLut::new(device, Box::new(BezoldBruckeLutComputer))?;
+        let handle = scene.add_image(bezold_brucke.backing_image())?;
+        debug_assert_eq!(handle, BindlessImageHandle(bindless::LUT_BEZOLD_BRUCKE));
+        image_luts.push(bezold_brucke);
 
-        let vertex_buffer = backend.device.create_buffer(
-            BufferDesc::new_gpu_only(
-                VERTEX_BUFFER_CAPACITY,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                    | vk::BufferUsageFlags::INDEX_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-            ),
-            "vertex buffer",
-            None,
-        )?;
-
-        let bindless_texture_sizes = backend
-            .device
-            .create_buffer(
-                BufferDesc::new_cpu_to_gpu(
-                    backend.device.max_bindless_descriptor_count() as usize
-                        * std::mem::size_of::<[f32; 4]>(),
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                ),
-                "bindless_texture_sizes",
-                None,
-            )
-            .unwrap();
-
-        let bindless_descriptor_set = create_bindless_descriptor_set(backend.device.as_ref());
-
-        // `meshes`
-        Self::write_descriptor_set_buffer(
-            &backend.device.raw,
-            bindless_descriptor_set,
-            0,
-            &mesh_buffer,
-        );
-
-        // `vertices`
-        Self::write_descriptor_set_buffer(
-            &backend.device.raw,
-            bindless_descriptor_set,
-            1,
-            &vertex_buffer,
-        );
-
-        // `bindless_texture_sizes`
-        Self::write_descriptor_set_buffer(
-            &backend.device.raw,
-            bindless_descriptor_set,
-            2,
-            &bindless_texture_sizes,
-        );
-
-        let supersample_count = 128;
-        let supersample_offsets = (1..=supersample_count)
-            .map(|i| Vec2::new(radical_inverse(i, 2) - 0.5, radical_inverse(i, 3) - 0.5))
-            .collect();
-        //let supersample_offsets = vec![Vec2::new(0.0, -0.5), Vec2::new(0.0, 0.5)];
-        /*let supersample_offsets = vec![
-            Vec2::new(0.25, 0.25),
-            Vec2::new(0.25, -0.25),
-            Vec2::new(-0.25, 0.25),
-            Vec2::new(-0.25, -0.25),
-        ];*/
-
-        let accel_scratch = backend
-            .device
-            .create_ray_tracing_acceleration_scratch_buffer()?;
-
-        #[cfg(feature = "dlss")]
-        let dlss = DlssRenderer::new(backend, render_extent, temporal_upscale_extent);
+        scene.add_default_textures()?;
 
         Ok(Self {
-            raster_simple_render_pass,
-
-            reset_reference_accumulation: false,
-            //cube_index_buffer: Arc::new(cube_index_buffer),
-            device: backend.device.clone(),
-            meshes: Default::default(),
-            instances: Default::default(),
-            instance_handles: Default::default(),
-            instance_handle_to_index: Default::default(),
-
-            mesh_lights: Default::default(),
-
-            mesh_blas: Default::default(),
-            tlas: Default::default(),
-            accel_scratch,
-
-            mesh_buffer: Mutex::new(Arc::new(mesh_buffer)),
-            vertex_buffer: Mutex::new(Arc::new(vertex_buffer)),
-            vertex_buffer_written: 0,
-            bindless_descriptor_set,
-            bindless_images: Default::default(),
-            image_luts: Default::default(),
-
-            next_bindless_image_id: 0,
-            next_instance_handle: 0,
-            bindless_texture_sizes,
-
-            rg_debug_hook: None,
-            render_mode: RenderMode::Standard,
-            frame_idx: 0u32,
-            prev_camera_matrices: None,
-
-            supersample_offsets,
-
-            post: PostProcessRenderer::new(backend.device.as_ref())?,
-            ssgi: SsgiRenderer::default(),
-            rtr: RtrRenderer::new(backend.device.as_ref())?,
-            lighting: LightingRenderer::new(),
-            ircache: IrcacheRenderer::new(backend.device.as_ref()),
-            rtdgi: RtdgiRenderer::default(),
-            taa: TaaRenderer::new(),
-            shadow_denoise: ShadowDenoiseRenderer::default(),
-            ibl: IblRenderer::default(),
-
-            #[cfg(feature = "dlss")]
-            dlss,
-            #[cfg(feature = "dlss")]
-            use_dlss: true,
-
+            device: device.clone(),
+            settings: RendererSettings::default(),
+            scene,
+            image_luts,
+            render_extent,
             temporal_upscale_extent,
-
-            debug_mode: RenderDebugMode::None,
-            debug_shading_mode: if backend.device.ray_tracing_enabled() {
-                0
-            } else {
-                // RTX OFF; HACK: reflections buffers currently smear without ray tracing.
-                4
-            },
-            debug_show_wrc: false,
-            ev_shift: 0.0,
-            dynamic_exposure: Default::default(),
-            contrast: 1.0,
-
-            sun_size_multiplier: 1.0, // Sun as seen from Earth
-            sun_color_multiplier: Vec3::ONE,
-            sky_ambient: Vec3::ZERO,
-
-            render_overrides: Default::default(),
-
+            frame_idx: 0,
+            prev_camera_matrices: None,
+            supersample_offsets: supersample_offsets(),
+            delta_time_seconds: DEFAULT_DELTA_TIME,
+            post: PostProcessRenderer::new(device)?,
+            ssgi: SsgiRenderer::default(),
+            taa: TaaRenderer::new(),
+            ibl: IblRenderer::default(),
+            ircache: IrcacheRenderer::default(),
+            shadow_denoise: ShadowDenoiseRenderer::default(),
+            rtdgi: RtdgiRenderer::default(),
+            rtr: RtrRenderer::new(device)?,
+            lighting: LightingRenderer::default(),
+            dynamic_exposure: DynamicExposureState::default(),
             exposure_state: Default::default(),
+            reset_reference_accumulation: false,
         })
     }
 
-    fn write_descriptor_set_buffer(
-        device: &kajiya_backend::ash::Device,
-        set: vk::DescriptorSet,
-        dst_binding: u32,
-        buffer: &Buffer,
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
+    pub fn settings(&self) -> &RendererSettings {
+        &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut RendererSettings {
+        &mut self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: RendererSettings) {
+        self.settings = settings;
+    }
+
+    /// The internal resolution given at creation (frames may render at
+    /// another one through [`WorldFrameDesc::render_extent`]).
+    pub fn render_extent(&self) -> [u32; 2] {
+        self.render_extent
+    }
+
+    /// The resolution TAA resolves to, and the size of the output image.
+    pub fn temporal_upscale_extent(&self) -> [u32; 2] {
+        self.temporal_upscale_extent
+    }
+
+    /// Changes the render and output (temporal upscale) resolutions, e.g.
+    /// when the view is resized. The temporal history no longer matches, so
+    /// the caller must also drop the render graph's temporal resources
+    /// (`Renderer::reset_temporal_resources`) before the next frame; the
+    /// frame index and the previous camera restart too.
+    pub fn set_output_extent(
+        &mut self,
+        render_extent: [u32; 2],
+        temporal_upscale_extent: [u32; 2],
     ) {
-        let buffer_info = vk::DescriptorBufferInfo::builder()
-            .buffer(buffer.raw)
-            .range(vk::WHOLE_SIZE)
-            .build();
+        self.render_extent = render_extent;
+        self.temporal_upscale_extent = temporal_upscale_extent;
+        self.frame_idx = 0;
+        self.prev_camera_matrices = None;
+    }
 
-        let write_descriptor_set = vk::WriteDescriptorSet::builder()
-            .dst_set(set)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .dst_binding(dst_binding)
-            .buffer_info(std::slice::from_ref(&buffer_info))
-            .build();
+    /// Whether this renderer uses hardware ray tracing (device support and
+    /// [`WorldRendererOptions::allow_ray_tracing`]).
+    pub fn ray_tracing_enabled(&self) -> bool {
+        self.scene.ray_tracing_enabled()
+    }
 
-        unsafe {
-            device.update_descriptor_sets(std::slice::from_ref(&write_descriptor_set), &[]);
+    /// Whether the frame uses the ray-traced passes (see
+    /// [`passes::rt`](super::passes::rt)).
+    pub fn ray_traced_passes_active(&self) -> bool {
+        self.ray_tracing_enabled() && RAY_TRACED_PASSES_AVAILABLE
+    }
+
+    /// The shading mode the lighting runs with: without the ray-traced
+    /// passes, the default mode falls back to RTX-off (as kajiya's default)
+    /// and so does the irradiance cache view, which needs the cache.
+    pub fn effective_shading_mode(&self) -> ShadingMode {
+        match self.settings.debug.shading_mode {
+            ShadingMode::Default | ShadingMode::Ircache if !self.ray_traced_passes_active() => {
+                ShadingMode::RtxOff
+            }
+            mode => mode,
         }
     }
 
-    fn add_bindless_image_view(&mut self, view: ImageView) -> BindlessImageHandle {
-        let handle = BindlessImageHandle(self.next_bindless_image_id as _);
-        self.next_bindless_image_id += 1;
-
-        let image_info = vk::DescriptorImageInfo::builder()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(view)
-            .build();
-
-        let write_descriptor_set = vk::WriteDescriptorSet::builder()
-            .dst_set(self.bindless_descriptor_set)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .dst_binding(BINDLESS_TEXURES_BINDING_INDEX as _)
-            .dst_array_element(handle.0 as _)
-            .image_info(std::slice::from_ref(&image_info))
-            .build();
-
-        unsafe {
-            self.device
-                .raw
-                .update_descriptor_sets(std::slice::from_ref(&write_descriptor_set), &[]);
-        }
-
-        handle
+    pub fn scene(&self) -> &GpuScene {
+        &self.scene
     }
 
-    pub fn add_image_lut(&mut self, computer: impl ComputeImageLut + 'static, id: usize) {
-        self.image_luts
-            .push(ImageLut::new(self.device.as_ref(), Box::new(computer)));
-
-        let handle = self.add_bindless_image_view(
-            self.image_luts
-                .last()
-                .unwrap()
-                .backing_image()
-                .view(self.device.as_ref(), &ImageViewDesc::default())
-                .unwrap(),
-        );
-
-        assert_eq!(handle.0 as usize, id);
+    pub fn scene_mut(&mut self) -> &mut GpuScene {
+        &mut self.scene
     }
 
-    pub fn add_image(&mut self, image: Arc<Image>) -> BindlessImageHandle {
-        let image_size: [f32; 4] = image.desc.extent_inv_extent_2d();
-
-        let handle = self.add_bindless_image_view(
-            image
-                .view(self.device.as_ref(), &ImageViewDesc::default())
-                .unwrap(),
-        );
-
-        self.bindless_images.push(image);
-
-        bytemuck::checked::cast_slice_mut::<u8, [f32; 4]>(
-            self.bindless_texture_sizes
-                .allocation
-                .mapped_slice_mut()
-                .unwrap(),
-        )[handle.0 as usize] = image_size;
-
-        handle
+    pub fn ibl_mut(&mut self) -> &mut IblRenderer {
+        &mut self.ibl
     }
 
     pub fn add_mesh(
         &mut self,
-        mesh: &'static PackedTriMesh::Flat,
-        opts: AddMeshOptions,
-    ) -> MeshHandle {
-        let mesh_idx = self.meshes.len();
-        let mut unique_images: Vec<AssetRef<GpuImage::Flat>> = mesh.maps.as_slice().to_vec();
-        unique_images.sort();
-        unique_images.dedup();
-
-        let loaded_images = {
-            let device = self.device.clone();
-            easy_parallel::Parallel::new()
-                .each(unique_images.iter(), |&asset| {
-                    load_gpu_image_asset(device, asset)
-                })
-                .run()
-        };
-        /*let loaded_images = {
-            let device = self.device.clone();
-            unique_images
-                .iter()
-                .map(|&asset| load_gpu_image_asset(device.clone(), asset))
-                .collect::<Vec<_>>()
-        };*/
-        let loaded_images = loaded_images.into_iter().map(|img| self.add_image(img));
-
-        let material_map_to_image: HashMap<AssetRef<GpuImage::Flat>, BindlessImageHandle> =
-            unique_images.into_iter().zip(loaded_images).collect();
-
-        let mut materials = mesh.materials.as_slice().to_vec();
-        {
-            let mesh_map_gpu_ids: Vec<BindlessImageHandle> = mesh
-                .maps
-                .as_slice()
-                .iter()
-                .map(|map| material_map_to_image[map])
-                .collect();
-
-            for mat in &mut materials {
-                for m in &mut mat.maps {
-                    *m = mesh_map_gpu_ids[*m as usize].0;
-                }
-            }
-        }
-
-        // If using emissives as lights, flag it in the material parameters
-        if opts.use_lights {
-            for mat in materials.iter_mut() {
-                mat.flags |= MeshMaterialFlags::MESH_MATERIAL_FLAG_EMISSIVE_USED_AS_LIGHT;
-            }
-        }
-
-        let vertex_data_offset = self.vertex_buffer_written as u32;
-
-        let mut buffer_builder = BufferBuilder::new();
-        let vertex_index_offset =
-            buffer_builder.append(mesh.indices.as_slice()) as u32 + vertex_data_offset;
-        let vertex_core_offset =
-            buffer_builder.append(mesh.verts.as_slice()) as u32 + vertex_data_offset;
-        let vertex_uv_offset =
-            buffer_builder.append(mesh.uvs.as_slice()) as u32 + vertex_data_offset;
-        let vertex_mat_offset =
-            buffer_builder.append(mesh.material_ids.as_slice()) as u32 + vertex_data_offset;
-        let vertex_aux_offset =
-            buffer_builder.append(mesh.colors.as_slice()) as u32 + vertex_data_offset;
-        let vertex_tangent_offset =
-            buffer_builder.append(mesh.tangents.as_slice()) as u32 + vertex_data_offset;
-        let mat_data_offset = buffer_builder.append(materials) as u32 + vertex_data_offset;
-
-        let total_buffer_size = buffer_builder.current_offset();
-        let mut vertex_buffer = self.vertex_buffer.lock();
-        buffer_builder
-            .upload(
-                self.device.as_ref(),
-                Arc::get_mut(&mut *vertex_buffer).expect("refs may not be retained"),
-                self.vertex_buffer_written,
-            )
-            .map_err(|err| self.device.report_error(err))
-            .unwrap();
-        self.vertex_buffer_written += total_buffer_size;
-
-        let mesh_buffer_dst = unsafe {
-            let mut mesh_buffer = self.mesh_buffer.lock();
-            let mesh_buffer = Arc::get_mut(&mut *mesh_buffer).expect("refs may not be retained");
-            let mesh_buffer_dst =
-                mesh_buffer.allocation.mapped_ptr().unwrap().as_ptr() as *mut GpuMesh;
-            std::slice::from_raw_parts_mut(mesh_buffer_dst, MAX_GPU_MESHES)
-        };
-
-        if self.device.ray_tracing_enabled() {
-            let base_da = vertex_buffer.device_address(&self.device);
-            let vertex_buffer_da = base_da + vertex_core_offset as u64;
-            let index_buffer_da = base_da + vertex_index_offset as u64;
-
-            let blas = self
-                .device
-                .create_ray_tracing_bottom_acceleration(&RayTracingBottomAccelerationDesc {
-                    geometries: vec![RayTracingGeometryDesc {
-                        geometry_type: RayTracingGeometryType::Triangle,
-                        vertex_buffer: vertex_buffer_da,
-                        index_buffer: index_buffer_da,
-                        vertex_format: vk::Format::R32G32B32_SFLOAT,
-                        vertex_stride: size_of::<PackedVertex>(),
-                        parts: vec![RayTracingGeometryPart {
-                            index_count: mesh.indices.len(),
-                            index_offset: 0,
-                            max_vertex: mesh
-                                .indices
-                                .as_slice()
-                                .iter()
-                                .copied()
-                                .max()
-                                .expect("mesh must not be empty"),
-                        }],
-                    }],
-                })
-                .expect("blas");
-
-            self.mesh_blas.push(Arc::new(blas));
-        }
-
-        mesh_buffer_dst[mesh_idx] = GpuMesh {
-            vertex_core_offset,
-            vertex_uv_offset,
-            vertex_mat_offset,
-            vertex_aux_offset,
-            vertex_tangent_offset,
-            mat_data_offset,
-            index_offset: vertex_index_offset,
-        };
-
-        self.meshes.push(UploadedTriMesh {
-            index_buffer_offset: vertex_index_offset as u64,
-            index_count: mesh.indices.len() as _,
-        });
-
-        let mesh_lights = if opts.use_lights {
-            let emissive_materials = mesh
-                .materials
-                .iter()
-                .map(|mat| mat.emissive[0] > 0.0 || mat.emissive[1] > 0.0 || mat.emissive[2] > 0.0)
-                .collect::<Vec<bool>>();
-
-            let mut mesh_lights: Vec<TriangleLight> = Vec::new();
-            for indices in mesh.indices.as_slice().chunks_exact(3) {
-                let mat_idx = mesh.material_ids[indices[0] as usize] as usize;
-                if !emissive_materials[mat_idx] {
-                    continue;
-                }
-
-                let v0 = mesh.verts[indices[0] as usize].pos;
-                let v1 = mesh.verts[indices[1] as usize].pos;
-                let v2 = mesh.verts[indices[2] as usize].pos;
-                let radiance = mesh.materials[mat_idx].emissive;
-
-                mesh_lights.push(TriangleLight {
-                    verts: [v0, v1, v2],
-                    radiance,
-                });
-            }
-
-            mesh_lights
-        } else {
-            Vec::new()
-        };
-
-        self.mesh_lights.push(MeshLightSet {
-            lights: mesh_lights,
-        });
-
-        MeshHandle(mesh_idx)
+        mesh: &MeshData,
+        options: AddMeshOptions,
+    ) -> Result<MeshId, RendererError> {
+        self.scene.add_mesh(mesh, options)
     }
 
-    pub fn add_instance(&mut self, mesh: MeshHandle, transform: Affine3A) -> InstanceHandle {
-        let handle = self.next_instance_handle;
-        self.next_instance_handle += 1;
-        let handle = InstanceHandle(handle);
-
-        let index = self.instances.len();
-
-        self.instances.push(MeshInstance {
-            transform,
-            prev_transform: transform,
-            mesh,
-            dynamic_parameters: InstanceDynamicParameters::default(),
-        });
-        self.instance_handles.push(handle);
-
-        assert_eq!(self.instances.len(), self.instance_handles.len());
-
-        self.instance_handle_to_index.insert(handle, index);
-
-        handle
-    }
-
-    pub fn remove_instance(&mut self, inst: InstanceHandle) {
-        let index = self
-            .instance_handle_to_index
-            .remove(&inst)
-            .expect("no such instance");
-        self.instances.swap_remove(index);
-        self.instance_handles.swap_remove(index);
-
-        // A new instance could have been moved into this slot in the vec.
-        // Make sure `instance_handle_to_index` reflects this.
-        if let Some(new_handle) = self.instance_handles.get(index).copied() {
-            self.instance_handle_to_index.insert(new_handle, index);
-        }
-    }
-
-    pub fn set_instance_transform(&mut self, inst: InstanceHandle, transform: Affine3A) {
-        let index = self.instance_handle_to_index[&inst];
-        self.instances[index].transform = transform;
-    }
-
-    pub fn get_instance_dynamic_parameters(
-        &self,
-        inst: InstanceHandle,
-    ) -> &InstanceDynamicParameters {
-        let index = self.instance_handle_to_index[&inst];
-        &self.instances[index].dynamic_parameters
-    }
-
-    pub fn get_instance_dynamic_parameters_mut(
+    pub fn add_instance(
         &mut self,
-        inst: InstanceHandle,
-    ) -> &mut InstanceDynamicParameters {
-        let index = self.instance_handle_to_index[&inst];
-        &mut self.instances[index].dynamic_parameters
+        mesh: MeshId,
+        transform: Affine3A,
+    ) -> Result<InstanceId, RendererError> {
+        self.scene.add_instance(mesh, transform)
     }
 
-    pub(crate) fn build_ray_tracing_top_level_acceleration(&mut self) {
-        let tlas = self
-            .device
-            .create_ray_tracing_top_acceleration(
-                &RayTracingTopAccelerationDesc {
-                    //instances: self.mesh_blas.iter().collect::<Vec<_>>(),
-                    instances: self
-                        .instances
-                        .iter()
-                        .map(|inst| RayTracingInstanceDesc {
-                            blas: self.mesh_blas[inst.mesh.0].clone(),
-                            transformation: inst.transform,
-                            mesh_index: inst.mesh.0 as u32,
-                        })
-                        .collect::<Vec<_>>(),
-                    preallocate_bytes: TLAS_PREALLOCATE_BYTES,
-                },
-                &self.accel_scratch,
-            )
-            .expect("tlas");
-
-        self.tlas = Some(Arc::new(tlas));
+    pub fn remove_instance(&mut self, instance: InstanceId) -> Result<(), RendererError> {
+        self.scene.remove_instance(instance)
     }
 
-    #[allow(dead_code)]
+    pub fn set_instance_transform(
+        &mut self,
+        instance: InstanceId,
+        transform: Affine3A,
+    ) -> Result<(), RendererError> {
+        self.scene.set_instance_transform(instance, transform)
+    }
+
+    pub fn instance_dynamic_parameters_mut(
+        &mut self,
+        instance: InstanceId,
+    ) -> Result<&mut InstanceDynamicParameters, RendererError> {
+        self.scene.instance_dynamic_parameters_mut(instance)
+    }
+
+    /// Adds an image (in the shader-read state) to the bindless textures,
+    /// for materials to reference with `TextureRef::Image`.
+    pub fn add_image(&mut self, image: Arc<Image>) -> Result<BindlessImageHandle, RendererError> {
+        self.scene.add_image(image)
+    }
+
+    /// Uploads a texture and adds it to the bindless textures.
+    pub fn add_texture(
+        &mut self,
+        texture: &TextureData,
+    ) -> Result<BindlessImageHandle, RendererError> {
+        self.scene.add_texture(texture)
+    }
+
+    /// Restarts the reference path tracer's accumulation next frame.
+    pub fn reset_reference_accumulation(&mut self) {
+        self.reset_reference_accumulation = true;
+    }
+
+    /// Restarts the TAA jitter sequence and the frame index.
     pub fn reset_frame_idx(&mut self) {
         self.frame_idx = 0;
     }
 
-    pub(super) fn prepare_top_level_acceleration(
-        &mut self,
-        rg: &mut rg::TemporalRenderGraph,
-    ) -> rg::Handle<RayTracingAcceleration> {
-        let mut tlas = rg.import(
-            self.tlas.as_ref().unwrap().clone(),
-            vk_sync::AccessType::AnyShaderReadOther,
-        );
-
-        let instances = self
-            .instances
-            .iter()
-            .map(|inst| RayTracingInstanceDesc {
-                blas: self.mesh_blas[inst.mesh.0].clone(),
-                transformation: inst.transform,
-                mesh_index: inst.mesh.0 as u32,
-            })
-            .collect::<Vec<_>>();
-
-        let mut pass = rg.add_pass("rebuild tlas");
-        let tlas_ref = pass.write(&mut tlas, AccessType::TransferWrite);
-
-        let accel_scratch = self.accel_scratch.clone();
-
-        pass.render(move |api| {
-            //let device = &api.device().raw;
-            let resources = &mut api.resources;
-            let instance_buffer_address = resources
-                .execution_params
-                .device
-                .fill_ray_tracing_instance_buffer(resources.dynamic_constants, &instances);
-            let tlas = api.resources.rt_acceleration(tlas_ref);
-
-            let cb = api.cb;
-            api.device().rebuild_ray_tracing_top_acceleration(
-                cb.raw,
-                instance_buffer_address,
-                instances.len(),
-                tlas,
-                &accel_scratch,
-            );
-
-            Ok(())
-        });
-
-        tlas
+    pub fn frame_idx(&self) -> u32 {
+        self.frame_idx
     }
 
-    fn store_prev_mesh_transforms(&mut self) {
-        for inst in &mut self.instances {
-            inst.prev_transform = inst.transform;
-        }
+    /// The exposure of the current render mode.
+    pub fn exposure_state(&self) -> ExposureState {
+        self.exposure_state[self.settings.render_mode as usize]
     }
 
     fn update_pre_exposure(&mut self) {
-        let dt = 1.0 / 60.0; // TODO
-
-        self.dynamic_exposure.update(-self.post.image_log2_lum, dt);
-        let ev_mult = (self.ev_shift + self.dynamic_exposure.ev_smoothed()).exp2();
-
-        let exposure_state = &mut self.exposure_state[self.render_mode as usize];
-
-        exposure_state.pre_mult_prev = exposure_state.pre_mult;
-
-        match self.render_mode {
-            RenderMode::Standard => {
-                // Smoothly blend the pre-exposure.
-                // TODO: Ensure we correctly use the previous frame's pre-mult in temporal shaders,
-                // and then nuke/speed-up this blending.
-                exposure_state.pre_mult = exposure_state.pre_mult * 0.9 + ev_mult * 0.1;
-
-                // Put the rest in post-exposure.
-                exposure_state.post_mult = ev_mult / exposure_state.pre_mult;
-            }
-            RenderMode::Reference => {
-                // The path tracer doesn't need pre-exposure.
-
-                exposure_state.pre_mult = 1.0;
-                exposure_state.post_mult = ev_mult;
-            }
-        }
-
-        exposure_state.pre_mult_delta = exposure_state.pre_mult / exposure_state.pre_mult_prev;
+        let exposure = self.settings.exposure;
+        self.dynamic_exposure.update(
+            &exposure.dynamic_exposure,
+            -self.post.image_log2_lum,
+            self.delta_time_seconds,
+        );
+        let ev_mult = (exposure.ev_shift
+            + self
+                .dynamic_exposure
+                .ev_smoothed(&exposure.dynamic_exposure))
+        .exp2();
+        let render_mode = self.settings.render_mode;
+        self.exposure_state[render_mode as usize].update(render_mode, ev_mult);
     }
 
-    pub fn exposure_state(&self) -> ExposureState {
-        self.exposure_state[self.render_mode as usize]
-    }
-
+    /// Records the frame into `rg` and returns the post-processed image
+    /// (B10G11R11, display-referred, at the temporal upscale extent). Write
+    /// it to the screen with [`passes::output::final_blit`](super::passes::output::final_blit) or
+    /// export it.
+    ///
+    /// Call [`WorldRenderer::prepare_frame_constants`] for the same frame
+    /// when the graph is drawn, then [`WorldRenderer::retire_frame`].
     pub fn prepare_render_graph(
         &mut self,
-        rg: &mut rg::TemporalRenderGraph,
+        rg: &mut TemporalRenderGraph,
         frame_desc: &WorldFrameDesc,
-    ) -> rg::Handle<Image> {
+    ) -> Result<Handle<Image>, RendererError> {
         self.update_pre_exposure();
+        self.scene.register_bindless_layout(rg);
 
-        rg.predefined_descriptor_set_layouts.insert(
-            1,
-            rg::PredefinedDescriptorSet {
-                bindings: BINDLESS_DESCRIPTOR_SET_LAYOUT.clone(),
-            },
-        );
-
-        for image_lut in self.image_luts.iter_mut() {
+        for image_lut in &mut self.image_luts {
             image_lut.compute_if_needed(rg);
         }
 
-        match self.render_mode {
+        match self.settings.render_mode {
             RenderMode::Standard => {
-                if USE_TAA_JITTER {
-                    self.taa.current_supersample_offset = self.supersample_offsets
-                        [self.frame_idx as usize % self.supersample_offsets.len()];
+                self.taa.current_supersample_offset = if USE_TAA_JITTER {
+                    self.supersample_offsets
+                        [self.frame_idx as usize % self.supersample_offsets.len()]
                 } else {
-                    self.taa.current_supersample_offset = Vec2::ZERO;
-                }
-
-                #[cfg(feature = "dlss")]
-                {
-                    self.dlss.current_supersample_offset = self.taa.current_supersample_offset;
-                }
-
+                    Vec2::ZERO
+                };
                 self.prepare_render_graph_standard(rg, frame_desc)
             }
             RenderMode::Reference => {
                 self.taa.current_supersample_offset = Vec2::ZERO;
-
-                #[cfg(feature = "dlss")]
-                {
-                    self.dlss.current_supersample_offset = self.taa.current_supersample_offset;
-                }
-
                 self.prepare_render_graph_reference(rg, frame_desc)
             }
         }
     }
 
+    fn post_params(&self) -> PostParams {
+        PostParams {
+            post_exposure_mult: self.exposure_state().post_mult,
+            contrast: self.settings.exposure.contrast,
+            histogram_clipping: self.settings.exposure.dynamic_exposure.histogram_clipping,
+        }
+    }
+
+    fn prepare_render_graph_standard(
+        &mut self,
+        rg: &mut TemporalRenderGraph,
+        frame_desc: &WorldFrameDesc,
+    ) -> Result<Handle<Image>, RendererError> {
+        let render_extent = frame_desc.render_extent;
+        let bindless_descriptor_set = self.scene.bindless_descriptor_set();
+
+        let tlas = if self.ray_traced_passes_active() {
+            self.scene.prepare_top_level_acceleration(rg)
+        } else {
+            None
+        };
+
+        let mut accum_img = temporal_image(
+            rg,
+            "root.accum",
+            ImageDesc::new_2d(Format::R16G16B16A16Sfloat, render_extent)
+                .usage(ImageUsage::SAMPLED | ImageUsage::STORAGE),
+        )?;
+
+        let sky_cube = match self.ibl.render(rg)? {
+            Some(cube) => cube,
+            None => sky::render_sky_cube(rg),
+        };
+        let convolved_sky_cube = sky::convolve_cube(rg, &sky_cube);
+
+        let mut gbuffer_depth = GbufferDepth::new(
+            rg.create(ImageDesc::new_2d(GEOMETRIC_NORMAL_FORMAT, render_extent)),
+            rg.create(ImageDesc::new_2d(GBUFFER_FORMAT, render_extent)),
+            rg.create(ImageDesc::new_2d(DEPTH_FORMAT, render_extent)),
+        );
+        let mut velocity_img = rg.create(ImageDesc::new_2d(VELOCITY_FORMAT, render_extent));
+        raster_meshes(
+            rg,
+            &mut gbuffer_depth,
+            &mut velocity_img,
+            self.scene.raster_data(),
+        );
+
+        let reprojection_map = calculate_reprojection_map(rg, &gbuffer_depth, &velocity_img)?;
+
+        let ssao = self
+            .ssgi
+            .render(rg, &mut gbuffer_depth, &reprojection_map, &accum_img)?;
+        // The ray-traced passes read the half-resolution G-buffer.
+        gbuffer_depth.half_res(rg);
+
+        // The ray-traced families, in kajiya's order (`passes::rt`).
+        let mut ircache_state = match tlas.as_ref() {
+            Some(_) => self.ircache.prepare(rg)?,
+            None => IrcacheRenderState::dummy(rg),
+        };
+
+        // Like kajiya, the world radiance cache is only traced for its
+        // debug views.
+        let wrc = match tlas.as_ref() {
+            Some(tlas) if self.settings.debug.show_wrc || self.settings.debug.wrc_see_through => {
+                rt::wrc::wrc_trace(
+                    rg,
+                    &mut ircache_state,
+                    &convolved_sky_cube,
+                    bindless_descriptor_set,
+                    tlas,
+                )
+            }
+            _ => rt::wrc::allocate_dummy_output(rg),
+        };
+
+        let traced_ircache = tlas.as_ref().map(|tlas| {
+            ircache_state.trace_irradiance(
+                rg,
+                &convolved_sky_cube,
+                bindless_descriptor_set,
+                tlas,
+                &wrc,
+            )
+        });
+
+        let sun_shadow_mask = match tlas.as_ref() {
+            Some(tlas) => rt::shadows::trace_sun_shadow_mask(
+                rg,
+                &gbuffer_depth,
+                tlas,
+                bindless_descriptor_set,
+            ),
+            None => rt::fallback_sun_shadow_mask(rg, &gbuffer_depth),
+        };
+
+        let reprojected_rtdgi = match tlas {
+            Some(_) => Some(self.rtdgi.reproject(rg, &reprojection_map)?),
+            None => None,
+        };
+
+        let sun_shadow_mask = if tlas.is_some() && self.settings.sun.size_multiplier > 0.0 {
+            self.shadow_denoise
+                .render(rg, &gbuffer_depth, &sun_shadow_mask, &reprojection_map)?
+        } else {
+            sun_shadow_mask
+        };
+
+        if let Some(traced_ircache) = traced_ircache {
+            ircache_state.sum_up_irradiance_for_sampling(rg, traced_ircache);
+        }
+
+        let (rtdgi, rtr) = match (tlas.as_ref(), reprojected_rtdgi) {
+            (Some(tlas), Some(reprojected_rtdgi)) => {
+                self.rtdgi.spatial_reuse_pass_count = self.settings.gi.rtdgi_spatial_reuse_passes;
+                self.rtdgi.use_raytraced_reservoir_visibility =
+                    self.settings.gi.use_raytraced_reservoir_visibility;
+                let rtdgi = self.rtdgi.render(
+                    rg,
+                    reprojected_rtdgi,
+                    &gbuffer_depth,
+                    &reprojection_map,
+                    &convolved_sky_cube,
+                    bindless_descriptor_set,
+                    &mut ircache_state,
+                    &wrc,
+                    tlas,
+                    &ssao,
+                )?;
+
+                self.rtr.reuse_rtdgi_rays = self.settings.reflections.reuse_rtdgi_rays;
+                let mut traced_rtr = self.rtr.trace(
+                    rg,
+                    &gbuffer_depth,
+                    &reprojection_map,
+                    &sky_cube,
+                    bindless_descriptor_set,
+                    tlas,
+                    &rtdgi.screen_irradiance_tex,
+                    rtdgi.candidates,
+                    &mut ircache_state,
+                    &wrc,
+                )?;
+
+                if self.scene.any_triangle_lights() {
+                    // Into the reflections, so both are filtered together.
+                    self.lighting.render_specular(
+                        &mut traced_rtr.resolved_tex,
+                        rg,
+                        &gbuffer_depth,
+                        bindless_descriptor_set,
+                        tlas,
+                    );
+                }
+
+                let rtr = traced_rtr.filter_temporal(rg, &gbuffer_depth, &reprojection_map);
+                (rtdgi.screen_irradiance_tex, rtr)
+            }
+            _ => (
+                rt::fallback_diffuse_gi(rg, &gbuffer_depth),
+                rt::fallback_reflections(rg, &gbuffer_depth),
+            ),
+        };
+
+        let mut debug_out_tex = rg.create(ImageDesc::new_2d(
+            Format::R16G16B16A16Sfloat,
+            gbuffer_depth.gbuffer.desc().extent_2d(),
+        ));
+
+        light_gbuffer(
+            rg,
+            &gbuffer_depth,
+            LightGbufferInputs {
+                shadow_mask: &sun_shadow_mask,
+                rtr: &rtr,
+                rtdgi: &rtdgi,
+                sky_cube: &sky_cube,
+                convolved_sky_cube: &convolved_sky_cube,
+                ssao: &ssao,
+                wrc: &wrc,
+            },
+            &mut ircache_state,
+            &mut accum_img,
+            &mut debug_out_tex,
+            bindless_descriptor_set,
+            LightGbufferOptions {
+                debug_shading_mode: self.effective_shading_mode().shader_value(),
+                debug_show_wrc: self.settings.debug.show_wrc && tlas.is_some(),
+                sky_ambient_fallback: self.settings.gi.sky_ambient_fallback
+                    && !self.ray_traced_passes_active(),
+            },
+        );
+
+        let anti_aliased = self
+            .taa
+            .render(
+                rg,
+                &debug_out_tex,
+                &reprojection_map,
+                &gbuffer_depth.depth,
+                self.temporal_upscale_extent,
+            )?
+            .this_frame_out;
+
+        let mut final_post_input =
+            motion_blur(rg, &anti_aliased, &gbuffer_depth.depth, &reprojection_map);
+
+        if let Some(tlas) = tlas.as_ref()
+            && self.settings.debug.wrc_see_through
+        {
+            wrc.see_through(
+                rg,
+                &convolved_sky_cube,
+                &mut ircache_state,
+                bindless_descriptor_set,
+                tlas,
+                &mut final_post_input,
+            );
+        }
+
+        let params = self.post_params();
+        Ok(self
+            .post
+            .render(rg, &final_post_input, bindless_descriptor_set, params))
+    }
+
+    fn prepare_render_graph_reference(
+        &mut self,
+        rg: &mut TemporalRenderGraph,
+        frame_desc: &WorldFrameDesc,
+    ) -> Result<Handle<Image>, RendererError> {
+        // `temporal_image` clears it when created.
+        let mut accum_img = temporal_image(
+            rg,
+            "refpt.accum",
+            ImageDesc::new_2d(Format::R32G32B32A32Sfloat, frame_desc.render_extent)
+                .usage(ImageUsage::SAMPLED | ImageUsage::STORAGE),
+        )?;
+
+        if self.reset_reference_accumulation {
+            self.reset_reference_accumulation = false;
+            imageops::clear_color(rg, &mut accum_img, [0.0; 4]);
+        }
+
+        let bindless_descriptor_set = self.scene.bindless_descriptor_set();
+        if self.ray_traced_passes_active()
+            && let Some(tlas) = self.scene.prepare_top_level_acceleration(rg)
+        {
+            rt::reference::reference_path_trace(rg, &mut accum_img, bindless_descriptor_set, &tlas);
+        }
+
+        let params = self.post_params();
+        Ok(self
+            .post
+            .render(rg, &accum_img, bindless_descriptor_set, params))
+    }
+
+    /// Writes the frame constants, the per-instance parameters and the
+    /// triangle lights into `dynamic_constants`; returns their offsets for
+    /// `Renderer::draw_frame`.
     pub fn prepare_frame_constants(
         &mut self,
         dynamic_constants: &mut DynamicConstants,
         frame_desc: &WorldFrameDesc,
         delta_time_seconds: f32,
     ) -> FrameConstantsLayout {
+        self.delta_time_seconds = delta_time_seconds;
+
         let mut view_constants = ViewConstants::builder(
             frame_desc.camera_matrices,
             self.prev_camera_matrices
@@ -1011,119 +647,60 @@ impl WorldRenderer {
             frame_desc.render_extent,
         )
         .build();
-
-        // Re-shuffle the jitter sequence if we've just used it up
-        /*if 0 == self.frame_idx % self.samples.len() as u32 && self.frame_idx > 0 {
-            use rand::{rngs::SmallRng, seq::SliceRandom, SeedableRng};
-            let mut rng = SmallRng::seed_from_u64(self.frame_idx as u64);
-
-            let prev_sample = self.samples.last().copied();
-            loop {
-                // Will most likely shuffle only once. Re-shuffles if the first sample
-                // in the new sequence is the same as the last sample in the last.
-                self.samples.shuffle(&mut rng);
-                if self.samples.first().copied() != prev_sample {
-                    break;
-                }
-            }
-        }*/
-
         view_constants.set_pixel_offset(
             self.taa.current_supersample_offset,
             frame_desc.render_extent.into(),
         );
 
-        let triangle_lights: Vec<TriangleLight> = self
-            .instances
-            .iter()
-            .flat_map(|inst| {
-                let (_scale, rotation, translation) =
-                    inst.transform.to_scale_rotation_translation();
-                let inst_position = translation;
-                let inst_rotation = rotation;
+        let triangle_lights = self.scene.world_triangle_lights();
 
-                let emissive_multiplier = Vec3::splat(inst.dynamic_parameters.emissive_multiplier);
-
-                self.mesh_lights[inst.mesh.0]
-                    .lights
-                    .iter()
-                    .map(move |light: &TriangleLight| {
-                        light
-                            .transform(inst_position, inst_rotation)
-                            .scale_radiance(emissive_multiplier)
-                    })
-            })
-            .collect();
-
-        // Initialize constants for the maximum allowed cascade count, even if we're not using them,
-        // so that we don't need to change the layout of frame constants up to this limit.
-        let mut ircache_cascades: [IrcacheCascadeConstants; IRCACHE_CASCADE_COUNT] =
-            Default::default();
-
+        // Initialized for the maximum cascade count, so the layout does not
+        // depend on the count in use.
+        self.ircache.enable_scroll = self.settings.gi.ircache_scroll;
         self.ircache
             .update_eye_position(view_constants.eye_position());
-
-        // Actually set the cascade constants we're using
-        for (i, c) in self.ircache.constants().iter().copied().enumerate() {
-            ircache_cascades[i] = c;
-        }
+        let ircache_cascades: [IrcacheCascadeConstants; IRCACHE_CASCADE_COUNT] =
+            self.ircache.constants();
 
         let real_sun_angular_radius = 0.53f32.to_radians() * 0.5;
+        let exposure_state = self.exposure_state();
+        let sun = self.settings.sun;
 
         let globals_offset = dynamic_constants.push(&FrameConstants {
             view_constants,
-            sun_direction: frame_desc.sun_direction.extend(0.0),
+            sun_direction: frame_desc.sun_direction.normalize().extend(0.0),
             frame_index: self.frame_idx,
             delta_time_seconds,
-            sun_angular_radius_cos: (self.sun_size_multiplier * real_sun_angular_radius).cos(),
-
-            sun_color_multiplier: self.sun_color_multiplier.extend(0.0),
-            sky_ambient: self.sky_ambient.extend(0.0),
-            triangle_light_count: triangle_lights.len() as _,
-
-            pre_exposure: self.exposure_state().pre_mult,
-            pre_exposure_prev: self.exposure_state().pre_mult_prev,
-            pre_exposure_delta: self.exposure_state().pre_mult_delta,
+            sun_angular_radius_cos: (sun.size_multiplier * real_sun_angular_radius).cos(),
+            triangle_light_count: triangle_lights.len() as u32,
+            sun_color_multiplier: sun.color_multiplier.extend(0.0),
+            sky_ambient: self.settings.sky_ambient.extend(0.0),
+            pre_exposure: exposure_state.pre_mult,
+            pre_exposure_prev: exposure_state.pre_mult_prev,
+            pre_exposure_delta: exposure_state.pre_mult_delta,
             pad0: 0.0,
-
-            render_overrides: self.render_overrides,
-
+            render_overrides: self.settings.overrides.to_gpu(),
             ircache_grid_center: self.ircache.grid_center().extend(1.0),
             ircache_cascades,
         });
 
-        let instance_dynamic_parameters_offset = dynamic_constants
-            .push_from_iter(self.instances.iter().map(|inst| inst.dynamic_parameters));
-
-        let triangle_lights_offset: u32 =
-            dynamic_constants.push_from_iter(triangle_lights.into_iter());
+        let instance_dynamic_parameters_offset =
+            dynamic_constants.push_from_iter(self.scene.instance_dynamic_constants().into_iter());
+        let triangle_lights_offset = dynamic_constants.push_from_iter(triangle_lights.into_iter());
 
         self.prev_camera_matrices = Some(frame_desc.camera_matrices);
 
-        rg::renderer::FrameConstantsLayout {
+        FrameConstantsLayout {
             globals_offset,
             instance_dynamic_parameters_offset,
             triangle_lights_offset,
         }
     }
 
+    /// Ends the frame: advances the frame index and keeps this frame's
+    /// instance transforms as the previous ones.
     pub fn retire_frame(&mut self) {
-        self.frame_idx = self.frame_idx.overflowing_add(1).0;
-        self.store_prev_mesh_transforms();
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+        self.scene.store_prev_transforms();
     }
-}
-
-fn radical_inverse(mut n: u32, base: u32) -> f32 {
-    let mut val = 0.0f32;
-    let inv_base = 1.0f32 / base as f32;
-    let mut inv_bi = inv_base;
-
-    while n > 0 {
-        let d_i = n % base;
-        val += d_i as f32 * inv_bi;
-        n = (n as f32 * inv_base) as u32;
-        inv_bi *= inv_base;
-    }
-
-    val
 }

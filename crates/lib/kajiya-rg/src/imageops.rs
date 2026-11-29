@@ -1,65 +1,30 @@
-use crate::{self as rg, RenderGraph};
-use kajiya_backend::{ash::vk, vk_sync::AccessType, vulkan::image::*};
+//! Small image passes, and the shortest examples of a hand-written pass.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0).
 
-pub fn clear_depth(rg: &mut RenderGraph, img: &mut rg::Handle<Image>) {
+use crate::graph::RenderGraph;
+use crate::resource::Handle;
+use kajiya_backend::{AccessType, Image};
+
+/// Clears every mip and layer of a depth image to `0.0` (the far plane with
+/// reverse Z).
+pub fn clear_depth(rg: &mut RenderGraph, img: &mut Handle<Image>) {
     let mut pass = rg.add_pass("clear depth");
     let output_ref = pass.write(img, AccessType::TransferWrite);
-
     pass.render(move |api| {
-        let raw_device = &api.device().raw;
-        let cb = api.cb;
-
         let image = api.resources.image(output_ref);
-
-        unsafe {
-            raw_device.cmd_clear_depth_stencil_image(
-                cb.raw,
-                image.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearDepthStencilValue {
-                    depth: 0f32,
-                    stencil: 0,
-                },
-                std::slice::from_ref(&vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::DEPTH,
-                    level_count: 1,
-                    layer_count: 1,
-                    ..Default::default()
-                }),
-            );
-        }
-
+        api.cb.clear_depth_image(image, 0.0);
         Ok(())
     });
 }
 
-pub fn clear_color(rg: &mut RenderGraph, img: &mut rg::Handle<Image>, clear_color: [f32; 4]) {
+/// Clears every mip and layer of a color image.
+pub fn clear_color(rg: &mut RenderGraph, img: &mut Handle<Image>, clear_color: [f32; 4]) {
     let mut pass = rg.add_pass("clear color");
     let output_ref = pass.write(img, AccessType::TransferWrite);
-
     pass.render(move |api| {
-        let raw_device = &api.device().raw;
-        let cb = api.cb;
-
         let image = api.resources.image(output_ref);
-
-        unsafe {
-            raw_device.cmd_clear_color_image(
-                cb.raw,
-                image.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue {
-                    float32: clear_color,
-                },
-                std::slice::from_ref(&vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    level_count: 1,
-                    layer_count: 1,
-                    ..Default::default()
-                }),
-            );
-        }
-
+        api.cb.clear_color_image(image, clear_color);
         Ok(())
     });
 }

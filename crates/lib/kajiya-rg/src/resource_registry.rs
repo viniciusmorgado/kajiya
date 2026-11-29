@@ -1,52 +1,48 @@
-use crate::{GraphResourceInfo, RenderGraphPipelines};
+//! The resources of an executing graph and their tracked states.
+//!
+//! Derived from kajiya's `kajiya-rg` (Embark Studios, MIT OR Apache-2.0).
 
-use super::{
-    graph::RenderGraphExecutionParams, resource::*, RgComputePipelineHandle,
+use crate::error::RenderGraphError;
+use crate::graph::{
+    RenderGraphExecutionParams, RenderGraphPipelines, RgComputePipelineHandle,
     RgRasterPipelineHandle, RgRtPipelineHandle,
 };
+use crate::resource::{GpuViewType, GraphRawResourceHandle, Ref};
+use crate::sync::{PassResourceAccessType, ResourceState};
 use kajiya_backend::{
-    ash::vk,
-    dynamic_constants::DynamicConstants,
-    vk_sync,
-    vulkan::{
-        ray_tracing::{RayTracingAcceleration, RayTracingPipeline},
-        shader::{ComputePipeline, RasterPipeline},
-    },
-    BackendError,
+    Buffer, CommandBuffer, ComputePipeline, Image, ImageView, ImageViewDesc, RasterPipeline,
+    RayTracingAcceleration, RayTracingPipeline, dynamic_constants::DynamicConstants,
 };
 use std::sync::Arc;
 
-pub struct PendingRenderResourceInfo {
-    pub(crate) resource: GraphResourceInfo,
-}
-
+/// A resource owned or borrowed by an executing graph.
 pub enum AnyRenderResource {
     OwnedImage(Image),
     ImportedImage(Arc<Image>),
     OwnedBuffer(Buffer),
     ImportedBuffer(Arc<Buffer>),
     ImportedRayTracingAcceleration(Arc<RayTracingAcceleration>),
-
-    // Must be replaced before access. Used to late-update swapchain resources.
-    Pending(PendingRenderResourceInfo),
+    /// The swapchain image of a present target, known only once it is
+    /// acquired. Replaced before any pass that uses it runs.
+    PendingSwapchainImage {
+        target_index: usize,
+    },
 }
 
 impl AnyRenderResource {
     #[track_caller]
-    pub fn borrow(&self) -> AnyRenderResourceRef {
+    pub fn borrow(&self) -> AnyRenderResourceRef<'_> {
         match self {
-            AnyRenderResource::OwnedImage(inner) => AnyRenderResourceRef::Image(inner),
-            AnyRenderResource::ImportedImage(inner) => AnyRenderResourceRef::Image(inner.as_ref()),
-            AnyRenderResource::OwnedBuffer(inner) => AnyRenderResourceRef::Buffer(inner),
-            AnyRenderResource::ImportedBuffer(inner) => {
-                AnyRenderResourceRef::Buffer(inner.as_ref())
+            Self::OwnedImage(inner) => AnyRenderResourceRef::Image(inner),
+            Self::ImportedImage(inner) => AnyRenderResourceRef::Image(inner),
+            Self::OwnedBuffer(inner) => AnyRenderResourceRef::Buffer(inner),
+            Self::ImportedBuffer(inner) => AnyRenderResourceRef::Buffer(inner),
+            Self::ImportedRayTracingAcceleration(inner) => {
+                AnyRenderResourceRef::RayTracingAcceleration(inner)
             }
-            AnyRenderResource::ImportedRayTracingAcceleration(inner) => {
-                AnyRenderResourceRef::RayTracingAcceleration(inner.as_ref())
-            }
-            AnyRenderResource::Pending { .. } => {
-                panic!("AnyRenderResource::borrow called while the resource was in Pending state")
-            }
+            Self::PendingSwapchainImage { target_index } => panic!(
+                "the swapchain image of present target {target_index} was used before it was acquired"
+            ),
         }
     }
 }
@@ -59,42 +55,38 @@ pub enum AnyRenderResourceRef<'a> {
 
 pub(crate) struct RegistryResource {
     pub resource: AnyRenderResource,
-    pub access_type: vk_sync::AccessType,
+    pub state: ResourceState,
 }
 
-pub struct ResourceRegistry<'exec_params, 'constants> {
-    pub execution_params: RenderGraphExecutionParams<'exec_params>,
+/// Resources, pipelines and per-frame constants of an executing graph, as
+/// seen by pass render closures.
+pub struct ResourceRegistry<'exec> {
+    pub execution_params: RenderGraphExecutionParams<'exec>,
     pub(crate) resources: Vec<RegistryResource>,
-    pub dynamic_constants: &'constants mut DynamicConstants,
-    pub pipelines: RenderGraphPipelines,
+    pub dynamic_constants: &'exec mut DynamicConstants,
+    pub(crate) pipelines: RenderGraphPipelines,
 }
 
-impl<'exec_params, 'constants> ResourceRegistry<'exec_params, 'constants> {
+impl ResourceRegistry<'_> {
     pub fn image<ViewType: GpuViewType>(&self, resource: Ref<Image, ViewType>) -> &Image {
-        self.image_from_raw_handle::<ViewType>(resource.handle)
+        self.image_from_raw_handle(resource.handle)
     }
 
-    pub(crate) fn image_from_raw_handle<ViewType: GpuViewType>(
-        &self,
-        handle: GraphRawResourceHandle,
-    ) -> &Image {
-        match &self.resources[handle.id as usize].resource.borrow() {
-            AnyRenderResourceRef::Image(img) => img,
-            _ => panic!(),
+    pub(crate) fn image_from_raw_handle(&self, handle: GraphRawResourceHandle) -> &Image {
+        match self.resources[handle.id as usize].resource.borrow() {
+            AnyRenderResourceRef::Image(image) => image,
+            _ => unreachable!("the resource is not an image"),
         }
     }
 
     pub fn buffer<ViewType: GpuViewType>(&self, resource: Ref<Buffer, ViewType>) -> &Buffer {
-        self.buffer_from_raw_handle::<ViewType>(resource.handle)
+        self.buffer_from_raw_handle(resource.handle)
     }
 
-    pub(crate) fn buffer_from_raw_handle<ViewType: GpuViewType>(
-        &self,
-        handle: GraphRawResourceHandle,
-    ) -> &Buffer {
-        match &self.resources[handle.id as usize].resource.borrow() {
+    pub(crate) fn buffer_from_raw_handle(&self, handle: GraphRawResourceHandle) -> &Buffer {
+        match self.resources[handle.id as usize].resource.borrow() {
             AnyRenderResourceRef::Buffer(buffer) => buffer,
-            _ => panic!(),
+            _ => unreachable!("the resource is not a buffer"),
         }
     }
 
@@ -102,50 +94,58 @@ impl<'exec_params, 'constants> ResourceRegistry<'exec_params, 'constants> {
         &self,
         resource: Ref<RayTracingAcceleration, ViewType>,
     ) -> &RayTracingAcceleration {
-        self.rt_acceleration_from_raw_handle::<ViewType>(resource.handle)
+        self.rt_acceleration_from_raw_handle(resource.handle)
     }
 
-    pub(crate) fn rt_acceleration_from_raw_handle<ViewType: GpuViewType>(
+    pub(crate) fn rt_acceleration_from_raw_handle(
         &self,
         handle: GraphRawResourceHandle,
     ) -> &RayTracingAcceleration {
-        match &self.resources[handle.id as usize].resource.borrow() {
-            AnyRenderResourceRef::RayTracingAcceleration(acc) => acc,
-            _ => panic!(),
+        match self.resources[handle.id as usize].resource.borrow() {
+            AnyRenderResourceRef::RayTracingAcceleration(accel) => accel,
+            _ => unreachable!("the resource is not an acceleration structure"),
         }
     }
 
-    pub(crate) fn image_view<'a, 's>(
-        &'s self,
-        resource: GraphRawResourceHandle,
+    /// A view of an image of the graph (cached by the image).
+    pub fn image_view(
+        &self,
+        handle: GraphRawResourceHandle,
         view_desc: &ImageViewDesc,
-    ) -> Result<vk::ImageView, BackendError>
-    where
-        's: 'a,
-    {
-        let view_desc = view_desc;
-
-        let image = match &self.resources[resource.id as usize].resource.borrow() {
-            AnyRenderResourceRef::Image(img) => *img,
-            _ => panic!(),
-        };
-
-        let device = self.execution_params.device;
-        image.view(device, view_desc)
+    ) -> Result<ImageView, RenderGraphError> {
+        Ok(self.image_from_raw_handle(handle).view(view_desc)?)
     }
 
     pub fn compute_pipeline(&self, pipeline: RgComputePipelineHandle) -> Arc<ComputePipeline> {
-        let handle = self.pipelines.compute[pipeline.id];
-        self.execution_params.pipeline_cache.get_compute(handle)
+        self.pipelines.compute[pipeline.id].clone()
     }
 
     pub fn raster_pipeline(&self, pipeline: RgRasterPipelineHandle) -> Arc<RasterPipeline> {
-        let handle = self.pipelines.raster[pipeline.id];
-        self.execution_params.pipeline_cache.get_raster(handle)
+        self.pipelines.raster[pipeline.id].clone()
     }
 
     pub fn ray_tracing_pipeline(&self, pipeline: RgRtPipelineHandle) -> Arc<RayTracingPipeline> {
-        let handle = self.pipelines.rt[pipeline.id];
-        self.execution_params.pipeline_cache.get_ray_tracing(handle)
+        self.pipelines.rt[pipeline.id].clone()
+    }
+
+    /// Moves resource `index` to `access`, recording the barrier if needed.
+    pub(crate) fn transition(
+        &mut self,
+        cb: &mut CommandBuffer<'_>,
+        index: usize,
+        access: PassResourceAccessType,
+    ) {
+        let resource = &mut self.resources[index];
+        let Some(t) = resource.state.transition(access) else {
+            return;
+        };
+        match resource.resource.borrow() {
+            AnyRenderResourceRef::Image(image) => {
+                cb.transition_image(image, t.prev, t.next, t.discard);
+            }
+            AnyRenderResourceRef::Buffer(_) | AnyRenderResourceRef::RayTracingAcceleration(_) => {
+                cb.memory_barrier(&[t.prev], &[t.next]);
+            }
+        }
     }
 }
