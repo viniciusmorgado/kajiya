@@ -15,7 +15,8 @@
 </div>
 
 > **Change of maintainer.** kajiya was created at Embark Studios by Tomasz
-> Stachowiak, and Embark no longer maintains it. It is now maintained
+> Stachowiak ([original repository](https://github.com/EmbarkStudios/kajiya)),
+> and Embark no longer maintains it. It is now maintained
 > independently by Vinicius Morgado, who is not affiliated with Embark
 > Studios; this repository is not endorsed by or connected to Embark. The
 > history, licenses and contributors of the original project are kept
