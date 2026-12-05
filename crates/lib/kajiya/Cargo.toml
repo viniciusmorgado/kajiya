@@ -16,10 +16,10 @@ kajiya-shared = { path = "../kajiya-shared" }
 blue-noise-sampler = "0.1.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.34.3", features = ["bytemuck"] }
-log = "0.4.29"
+log = "0.4.35"
 thiserror = "2.0.21"
 
 [build-dependencies]
-png = "0.18"
+png = "0.18.1"
 
 [dev-dependencies]

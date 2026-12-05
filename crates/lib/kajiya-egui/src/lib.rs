@@ -269,12 +269,12 @@ impl UiRenderer {
 
     fn apply_delta(&mut self, id: TextureId, delta: &ImageDelta) -> Result<(), RenderGraphError> {
         let ImageData::Color(image) = &delta.image;
-        let [width, height] = image.size;
+        let [width, height] = image.resolution();
         let (width, height) = (width as u32, height as u32);
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let pixels: &[u8] = bytemuck::cast_slice(&image.pixels);
+        let pixels: &[u8] = bytemuck::cast_slice(image.pixels());
         let nearest = delta.options.magnification == TextureFilter::Nearest;
 
         match delta.pos {
