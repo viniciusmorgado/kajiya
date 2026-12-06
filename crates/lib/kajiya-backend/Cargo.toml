@@ -13,5 +13,5 @@ ash-window = "0.13.0"
 gpu-allocator = { version = "0.28.0", default-features = false, features = ["vulkan", "std"] }
 raw-window-handle = "0.6.2"
 glam = { version = "0.34.3", features = ["bytemuck"] }
-log = "0.4.29"
+log = "0.4.35"
 thiserror = "2.0.21"

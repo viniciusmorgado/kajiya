@@ -13,4 +13,4 @@ kajiya = { path = "../../lib/kajiya" }
 kajiya-asset = { path = "../../lib/kajiya-asset" }
 kajiya-simple = { path = "../../lib/kajiya-simple" }
 
-anyhow = "1.0"
+anyhow = "1.0.105"
